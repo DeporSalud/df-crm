@@ -355,7 +355,12 @@ export function isStudentMatriculaExenta(
   if (!student) return false;
   if (student.matricula_exenta === true) return true;
 
-  const rawDir = typeof student.direccion === "string" ? student.direccion : "";
+  const rawDir =
+    typeof student.raw_direccion === "string" && student.raw_direccion
+      ? student.raw_direccion
+      : typeof student.direccion === "string"
+      ? student.direccion
+      : "";
   const markerIdx = rawDir.indexOf("DF_MATRICULA:");
   if (markerIdx === -1) return false;
 
@@ -483,7 +488,12 @@ function hasCloudPaidSeasonBonoOrMatricula(student?: any, currentSeason?: string
   if ((!currentSeason || currentSeason === "2026-2027") && student.id && VERIFIED_BONO_PURCHASE_DATES[student.id]) {
     return true;
   }
-  const rawDir = typeof student.direccion === "string" ? student.direccion : "";
+  const rawDir =
+    typeof student.raw_direccion === "string" && student.raw_direccion
+      ? student.raw_direccion
+      : typeof student.direccion === "string"
+      ? student.direccion
+      : "";
   const markerIdx = rawDir.indexOf("DF_PAGOS:");
   if (markerIdx === -1) return false;
   const after = rawDir.slice(markerIdx + "DF_PAGOS:".length);
