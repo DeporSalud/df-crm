@@ -13,6 +13,7 @@
 
 // @ts-ignore
 import { getEndOfDayMadrid, getMadridDateISO } from "./timezones.ts";
+import { isOpenClassCuadrante } from "./classScheduleUtils";
 export { getEndOfDayMadrid, getMadridDateISO };
 
 export const PRECIO_MATRICULA_ANUAL = 15;
@@ -105,7 +106,7 @@ export interface BonoCalculationInput {
   currentDate?: Date;
 }
 
-export type ExemptionType = "regular" | "teacher" | "repeat_buyer" | "promo_septiembre" | "october_renewal_50" | "clase_suelta" | "none";
+export type ExemptionType = "regular" | "teacher" | "exencion_recepcion" | "repeat_buyer" | "promo_septiembre" | "october_renewal_50" | "clase_suelta" | "none";
 
 export interface BonoCalculationResult {
   bonoId: string;
@@ -241,6 +242,9 @@ export function isRegularClassStudent(
 
   if (Array.isArray(student.alumnos_clases)) {
     const hasRegular = student.alumnos_clases.some((item: any) => {
+      if (item && typeof item === "object" && item.clases_cuadrante && isOpenClassCuadrante(item.clases_cuadrante)) {
+        return false;
+      }
       const cId = typeof item === "string" ? item : (item?.clase_id || "");
       return isRegularClassId(cId);
     });
@@ -341,6 +345,38 @@ export function getSeasonDateRange(seasonStr: string): { start: Date; end: Date 
 }
 
 /**
+ * Detecta si el alumno tiene activada en Recepción la opción "Quitar matrícula (0 €) / Exento de matrícula"
+ * persistida en la nube (`DF_MATRICULA:` en `alumnos.direccion`) o en `matricula_exenta`.
+ */
+export function isStudentMatriculaExenta(
+  student?: any,
+  date: Date = new Date()
+): boolean {
+  if (!student) return false;
+  if (student.matricula_exenta === true) return true;
+
+  const rawDir = typeof student.direccion === "string" ? student.direccion : "";
+  const markerIdx = rawDir.indexOf("DF_MATRICULA:");
+  if (markerIdx === -1) return false;
+
+  const after = rawDir.slice(markerIdx + "DF_MATRICULA:".length);
+  const nextMarkerIdx = after.indexOf("||DF_");
+  const jsonPart = (nextMarkerIdx === -1 ? after : after.slice(0, nextMarkerIdx)).replace(/\|\|\s*$/, "").trim();
+  try {
+    const parsed = JSON.parse(jsonPart);
+    if (parsed && typeof parsed === "object" && parsed.exenta === true) {
+      if (typeof parsed.temporada === "string" && parsed.temporada.trim()) {
+        return parsed.temporada.trim() === getCurrentSeason(date);
+      }
+      return true;
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
+/**
  * Evaluates whether student has paid the registration fee for the active season.
  * ZERO localStorage! Reads directly from student entity fetched from Supabase.
  */
@@ -349,6 +385,7 @@ export function isMatriculaValidForCurrentSeason(
   date: Date = new Date()
 ): boolean {
   if (!student) return false;
+  if (isStudentMatriculaExenta(student, date)) return true;
 
   const currentSeason = getCurrentSeason(date);
 
@@ -738,6 +775,24 @@ export function calculateBonoPriceAndMatricula(params: BonoCalculationInput): Bo
       isExempt: true,
       exemptionType: "regular",
       exemptionLabel: "0,00€ (Exenta por ser alumno de Clases Regulares)",
+      totalToPay: effectiveBasePrice,
+      isFirstBonoOfYear: false,
+      temporada: currentSeason,
+    };
+  }
+
+  // 2.5 Alumno con Matrícula Exenta (0,00 €) marcada en Recepción
+  if (isStudentMatriculaExenta(student, calcDate) && isFirstBonoOfYearExplicit !== true) {
+    return {
+      bonoId,
+      basePrice: effectiveBasePrice,
+      discountPercentage: 0,
+      discountAmount: 0,
+      bonoPrice: effectiveBasePrice,
+      matriculaCost: 0.00,
+      isExempt: true,
+      exemptionType: "exencion_recepcion",
+      exemptionLabel: "0,00€ (Exento de matrícula en Recepción)",
       totalToPay: effectiveBasePrice,
       isFirstBonoOfYear: false,
       temporada: currentSeason,

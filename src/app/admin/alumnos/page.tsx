@@ -21,17 +21,19 @@ import { exportAlumnosCSV, parseAlumnosCSV } from "@/lib/csvUtils";
 import { openGlobalCobro } from "@/components/GlobalCobroModal";
 import { getPagosByAlumno } from "@/lib/pagosService";
 import { syncReservasFromSupabase } from "@/lib/openClassService";
-import { extractCleanAddress, preserveTeacherMetaOnAddressSave } from "@/lib/teacherRegistryService";
+import { extractCleanAddress, buildStudentDireccionWithMatricula } from "@/lib/teacherRegistryService";
 import { isPilatesProfile } from "@/lib/pilatesService";
-import { getTeacherForClassDate } from "@/lib/classScheduleUtils";
-import { CheckCircle2, Info } from "lucide-react";
+import { getTeacherForClassDate, isOpenClassCuadrante } from "@/lib/classScheduleUtils";
+import { CheckCircle2, Info, ShieldCheck } from "lucide-react";
 
 import { getStoredIBAN, saveStoredIBAN, deleteStoredIBAN } from "@/lib/ibanStorage";
 import { 
   isPromoSeptiembreBono, 
   calculateBonoExpirationDate, 
   subtractOneCalendarMonthMadrid,
-  addOneCalendarMonthMadrid 
+  addOneCalendarMonthMadrid,
+  isStudentMatriculaExenta,
+  getCurrentSeason
 } from "@/lib/matriculaService";
 import { getBonosAlumnos, saveBonosAlumnos } from "@/lib/ventajasService";
 import { 
@@ -192,11 +194,18 @@ export default function AlumnosPage() {
       const params = new URLSearchParams(window.location.search);
       const urlSearch = params.get("search");
       const urlSede = params.get("sede");
+      const urlNuevo = params.get("nuevo");
       if (urlSearch) {
         setSearchTerm(urlSearch);
       }
       if (urlSede === "consolidado" && activeSede !== "consolidado") {
         setActiveSede("consolidado");
+      }
+      if (urlNuevo === "1") {
+        const cleanUrl = new URL(window.location.href);
+        cleanUrl.searchParams.delete("nuevo");
+        window.history.replaceState({}, "", cleanUrl.pathname + (cleanUrl.search || ""));
+        handleOpenCreate();
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -268,6 +277,7 @@ export default function AlumnosPage() {
     bono_caducidad: "",
     nfc_token: "",
     estado: "Activo",
+    matricula_exenta: false,
     clases_asignadas: [] as string[]
   };
 
@@ -401,6 +411,7 @@ export default function AlumnosPage() {
     bono_caducidad: string;
     clases_asignadas: string[];
     raw_direccion?: string;
+    matricula_exenta?: boolean;
   } | null>(null);
 
   const handleOpenCreate = async () => {
@@ -445,15 +456,12 @@ export default function AlumnosPage() {
     // Fetch student assigned classes (excluding Open Classes)
     const { data: assigned } = await supabase
       .from("alumnos_clases")
-      .select("clase_id, clases_cuadrante(nombre_clase)")
+      .select("clase_id, clases_cuadrante(id, nombre_clase, profesor)")
       .eq("alumno_id", liveStudent.id);
       
     const assignedIds = assigned 
       ? assigned
-          .filter((a: any) => {
-            const nom = a.clases_cuadrante?.nombre_clase || "";
-            return !nom.toUpperCase().includes("OPEN") && !nom.toUpperCase().includes("FORMACI");
-          })
+          .filter((a: any) => !isOpenClassCuadrante(a.clases_cuadrante))
           .map((a: any) => a.clase_id) 
       : [];
     const studentIban = liveStudent.iban || getStoredIBAN(liveStudent.id);
@@ -469,13 +477,15 @@ export default function AlumnosPage() {
     const initialCuota = (initialIsBono || initialIsSinPlan || (assignedIds.length === 0 && !initialPlan.toLowerCase().includes("regular")))
       ? 0
       : feeInfo.cuotaBase;
+    const initialMatriculaExenta = isStudentMatriculaExenta(liveStudent);
 
     initialEditSnapshotRef.current = {
       plan_activo: initialPlan,
       clases_restantes: initialClasesRestantes,
       bono_caducidad: initialBonoCaducidad,
       clases_asignadas: [...assignedIds],
-      raw_direccion: liveStudent.direccion || ""
+      raw_direccion: liveStudent.direccion || "",
+      matricula_exenta: initialMatriculaExenta
     };
 
     setFormData({
@@ -494,6 +504,7 @@ export default function AlumnosPage() {
       bono_caducidad: initialBonoCaducidad,
       nfc_token: liveStudent.nfc_token || "",
       estado: liveStudent.estado || "Activo",
+      matricula_exenta: initialMatriculaExenta,
       clases_asignadas: assignedIds
     });
     setIsModalOpen(true);
@@ -708,13 +719,20 @@ export default function AlumnosPage() {
         finalPlan.toLowerCase().includes("ilimitad"));
 
     // Prepare clean payload containing only columns present in Supabase 'alumnos' table
+    const computedDireccion = buildStudentDireccionWithMatricula(
+      formData.direccion,
+      isEditing ? snap?.raw_direccion : null,
+      Boolean(formData.matricula_exenta),
+      getCurrentSeason()
+    );
+
     const payload: Record<string, any> = {
       sede: formData.sede || (activeSede !== "consolidado" ? activeSede : "tejar"),
       nombre_completo: formData.nombre_completo.trim(),
       telefono: normalizePhoneDigits(formData.telefono) || formData.telefono.trim(),
       email: normalizeEmail(formData.email) || null,
       dni: normalizeDNI(formData.dni) || null,
-      direccion: isEditing ? preserveTeacherMetaOnAddressSave(formData.direccion, snap?.raw_direccion) : (formData.direccion.trim() || null),
+      direccion: computedDireccion,
       fecha_nacimiento: formData.fecha_nacimiento || null,
       plan_activo: finalPlan,
       nfc_token: formData.nfc_token.trim() || null,
@@ -754,27 +772,25 @@ export default function AlumnosPage() {
           try {
             const { data: usedRows } = await supabase
               .from("alumnos_clases")
-              .select("id, clase_id, asignado_en, clases_cuadrante(nombre_clase)")
+              .select("id, clase_id, asignado_en, clases_cuadrante(id, nombre_clase, profesor)")
               .eq("alumno_id", editingId)
               .gte("asignado_en", `${startISO}T00:00:00`);
 
             const { data: attRows } = await supabase
               .from("asistencias")
-              .select("id, clase_id, fecha_hora, clases_cuadrante(nombre_clase)")
+              .select("id, clase_id, fecha_hora, clases_cuadrante(id, nombre_clase, profesor)")
               .eq("alumno_id", editingId)
               .gte("fecha_hora", `${startISO}T00:00:00`);
 
             const sessionSet = new Set<string>();
             for (const r of (usedRows || []) as any[]) {
-              const cname = (r.clases_cuadrante?.nombre_clase || "").toUpperCase();
-              if (cname.includes("OPEN") || cname.includes("FORMACI")) {
+              if (isOpenClassCuadrante(r.clases_cuadrante)) {
                 const d = String(r.asignado_en || "").slice(0, 10);
                 sessionSet.add(`${r.clase_id}::${d}`);
               }
             }
             for (const a of (attRows || []) as any[]) {
-              const cname = (a.clases_cuadrante?.nombre_clase || "").toUpperCase();
-              if (cname.includes("OPEN") || cname.includes("FORMACI")) {
+              if (isOpenClassCuadrante(a.clases_cuadrante)) {
                 const d = String(a.fecha_hora || "").slice(0, 10);
                 sessionSet.add(`${a.clase_id}::${d}`);
               }
@@ -881,10 +897,10 @@ export default function AlumnosPage() {
         // Fetch open class IDs to prevent deleting them
         const { data: openClasses } = await supabase
           .from("clases_cuadrante")
-          .select("id, nombre_clase");
+          .select("id, nombre_clase, profesor");
         const openClassIds = new Set(
           (openClasses || [])
-            .filter(c => (c.nombre_clase || "").toUpperCase().includes("OPEN") || (c.nombre_clase || "").toUpperCase().includes("FORMACI"))
+            .filter(c => isOpenClassCuadrante(c))
             .map(c => c.id)
         );
 
@@ -914,12 +930,13 @@ export default function AlumnosPage() {
       }
     }
 
+    const matriculaSuffix = formData.matricula_exenta ? " • Matrícula: 0,00 € (Exento)" : "";
     logActivity({
       origen: "recepcion",
       tipo_evento: "edicion_alumno",
       descripcion: isEditing 
-        ? `Alumno editado: ${formData.nombre_completo}`
-        : `Nuevo alumno matriculado: ${formData.nombre_completo}`,
+        ? `Alumno editado: ${formData.nombre_completo}${matriculaSuffix}`
+        : `Nuevo alumno matriculado: ${formData.nombre_completo}${matriculaSuffix}`,
       usuario_afectado: formData.nombre_completo,
       sede: formData.sede === "tejar" ? "Studio 1 Plaza El Tejar" : "Studio 2 Paseo Castilla"
     });
@@ -930,9 +947,10 @@ export default function AlumnosPage() {
     setAppModal({
       isOpen: true,
       title: isEditing ? "Alumno Actualizado" : "Alumno Matriculado",
-      message: isEditing 
+      message: (isEditing 
         ? `Los datos de "${formData.nombre_completo}" se han guardado correctamente.`
-        : `El alumno "${formData.nombre_completo}" ha sido matriculado con éxito.`,
+        : `El alumno "${formData.nombre_completo}" ha sido matriculado con éxito.`) +
+        (formData.matricula_exenta ? "\n\n✓ Matrícula fijada a 0,00 € (Exento de matrícula — sin cargo pendiente)." : ""),
       type: "success",
       confirmText: "Aceptar"
     });
@@ -984,8 +1002,7 @@ export default function AlumnosPage() {
   };
 
   const displayedModalClasses = availableClasses.filter(c => {
-    const cname = (c.nombre_clase || "").toUpperCase();
-    if (cname.includes("OPEN") || cname.includes("FORMACI")) return false;
+    if (isOpenClassCuadrante(c)) return false;
     if (modalSedeFilter === "tejar") return c.sede === "tejar";
     if (modalSedeFilter === "castilla") return c.sede === "castilla";
     return true;
@@ -1220,6 +1237,11 @@ export default function AlumnosPage() {
                         ) : (
                           <span className="font-semibold text-[var(--color-text-title)] text-xs block">
                             {student.plan_activo}
+                          </span>
+                        )}
+                        {isStudentMatriculaExenta(student) && (
+                          <span className="mt-1 inline-flex items-center gap-1 text-[10px] font-bold text-emerald-400 bg-emerald-500/10 px-2 py-0.5 rounded-full border border-emerald-500/25">
+                            ✓ Matrícula 0,00 € (Exento)
                           </span>
                         )}
                       </td>
@@ -1654,6 +1676,20 @@ export default function AlumnosPage() {
                       </strong>
                     </div>
 
+                    <div className="p-3.5 rounded-xl bg-[var(--color-bg)] border border-[var(--color-border)] col-span-2 flex items-center justify-between gap-2">
+                      <div>
+                        <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block">Matrícula de Alta</span>
+                        <strong className={`text-sm font-mono block mt-0.5 ${isStudentMatriculaExenta(historyStudent) ? "text-emerald-400" : "text-white"}`}>
+                          {isStudentMatriculaExenta(historyStudent) ? "0,00 € (Exento de matrícula)" : "Tarifa estándar de temporada"}
+                        </strong>
+                      </div>
+                      {isStudentMatriculaExenta(historyStudent) && (
+                        <span className="text-[10px] font-extrabold uppercase tracking-wider px-2.5 py-1 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                          Matrícula 0 €
+                        </span>
+                      )}
+                    </div>
+
                     <div className="p-3.5 rounded-xl bg-[var(--color-bg)] border border-[var(--color-border)] col-span-2 space-y-1">
                       <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block">Dirección Domicilio</span>
                       <strong className="text-white text-sm block">{extractCleanAddress(historyStudent.direccion) || "Sin dirección registrada"}</strong>
@@ -2038,6 +2074,86 @@ export default function AlumnosPage() {
                         ))}
                       </div>
                     </div>
+
+                    {/* Opción Recepción: Quitar Matrícula (0,00 € / Exento de matrícula) */}
+                    <div className="md:col-span-2">
+                      <div
+                        className={`p-3.5 rounded-2xl border transition-all flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+                          formData.matricula_exenta
+                            ? "bg-emerald-500/10 border-emerald-500/40 shadow-sm shadow-emerald-950/30"
+                            : "bg-[var(--color-bg)] border-[var(--color-border)]"
+                        }`}
+                      >
+                        <div className="flex items-start gap-2.5">
+                          <div
+                            className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 border transition-colors ${
+                              formData.matricula_exenta
+                                ? "bg-emerald-500/20 text-emerald-400 border-emerald-500/40"
+                                : "bg-slate-800/80 text-slate-400 border-slate-700"
+                            }`}
+                          >
+                            <ShieldCheck size={18} />
+                          </div>
+                          <div>
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <span className="text-xs font-extrabold text-white tracking-wide">
+                                Matrícula de Alta
+                              </span>
+                              <span
+                                className={`text-[10px] font-mono font-extrabold px-2 py-0.5 rounded-full border ${
+                                  formData.matricula_exenta
+                                    ? "bg-emerald-500/20 text-emerald-300 border-emerald-500/40"
+                                    : "bg-slate-800 text-slate-300 border-slate-700"
+                                }`}
+                              >
+                                {formData.matricula_exenta ? "0,00 € · Exento" : "Tarifa habitual"}
+                              </span>
+                            </div>
+                            <p className="text-[11px] text-slate-300 mt-0.5 leading-snug">
+                              {formData.matricula_exenta
+                                ? "Matrícula fijada a 0,00 € para este alumno (sin cargo ni deuda pendiente en Recepción ni en compra de Bonos)."
+                                : "Cálculo habitual activo (15,00 € en primer Bono Open Class / 20,00 € en Curso Regular)."}
+                            </p>
+                          </div>
+                        </div>
+
+                        <label
+                          htmlFor="toggle-quitar-matricula"
+                          className={`inline-flex items-center gap-2.5 px-3.5 py-2 rounded-xl border text-xs font-bold cursor-pointer select-none transition-all shrink-0 self-start sm:self-center ${
+                            formData.matricula_exenta
+                              ? "bg-emerald-500/20 border-emerald-400/50 text-emerald-200 hover:bg-emerald-500/25"
+                              : "bg-[var(--color-bg-card)] border-[var(--color-border)] text-slate-200 hover:border-slate-500"
+                          }`}
+                        >
+                          <input
+                            id="toggle-quitar-matricula"
+                            type="checkbox"
+                            checked={Boolean(formData.matricula_exenta)}
+                            onChange={(e) =>
+                              setFormData((prev) => ({
+                                ...prev,
+                                matricula_exenta: e.target.checked,
+                              }))
+                            }
+                            className="sr-only peer"
+                          />
+                          <span
+                            aria-hidden="true"
+                            className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors peer-focus-visible:ring-2 peer-focus-visible:ring-emerald-400 peer-focus-visible:ring-offset-2 peer-focus-visible:ring-offset-slate-900 ${
+                              formData.matricula_exenta ? "bg-emerald-500" : "bg-slate-600"
+                            }`}
+                          >
+                            <span
+                              className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow transition-transform ${
+                                formData.matricula_exenta ? "translate-x-4" : "translate-x-1"
+                              }`}
+                            />
+                          </span>
+                          <span>Quitar matrícula (0 €)</span>
+                        </label>
+                      </div>
+                    </div>
+
                     <div>
                       <label className="block text-xs font-semibold text-[var(--color-text-secondary)] mb-1">Estado</label>
                       <select 

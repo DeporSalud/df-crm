@@ -7,6 +7,7 @@ import {
   parseClassSchedule,
   isClassActiveOnDate,
   getTeacherForClassDate,
+  isOpenClassCuadrante,
 } from "@/lib/classScheduleUtils";
 import {
   normalizeEmail,
@@ -1165,10 +1166,8 @@ export async function syncReservasFromSupabase(): Promise<OpenClassReserva[]> {
       }
       if (!c) continue;
 
-      const isOC = 
-        (c.nombre_clase || "").toUpperCase().includes("OPEN") ||
-        (c.nombre_clase || "").toUpperCase().includes("FORMACI") ||
-        c.tipo_clase === "Open Class" ||
+      const isOC =
+        isOpenClassCuadrante(c) ||
         DEFAULT_STUDIO2_OPEN_CLASSES.some(def => def.id === normClassId) ||
         Boolean(LEGACY_ID_MAP[row.clase_id]);
 
@@ -1630,7 +1629,7 @@ export async function resolveClassForCheckIn(
         .filter((e: any) => {
           const c = e.clases_cuadrante;
           if (!c || (c.dia_semana || "").toUpperCase() !== hoyDia) return false;
-          const isOpen = (c.nombre_clase || "").toUpperCase().includes("OPEN") || c.tipo_clase === "Open Class";
+          const isOpen = isOpenClassCuadrante(c);
           // Si es Open Class, SOLO cuenta como reserva de hoy si asignado_en corresponde a todayISO
           if (isOpen && e.asignado_en) {
             return cleanDateISO(e.asignado_en) === todayISO;
@@ -1670,7 +1669,7 @@ export async function resolveClassForCheckIn(
       }
 
       if (bestRegular) {
-        const isOpen = (bestRegular.nombre_clase || "").toUpperCase().includes("OPEN") || bestRegular.tipo_clase === "Open Class";
+        const isOpen = isOpenClassCuadrante(bestRegular);
         const timing = resolveClassTiming(bestRegular.hora_inicio, bestRegular.hora_fin);
 
         let customMessage = timing.timingMessage;
@@ -1761,7 +1760,7 @@ export async function resolveClassForCheckIn(
 
         // Solo usar la clase si estamos dentro del rango temporal (±50 min)
         if (currentMinutes >= (startMin - 50) && currentMinutes <= (endMin + 30)) {
-          const isPrefOpen = (prefClass.nombre_clase || "").toUpperCase().includes("OPEN");
+          const isPrefOpen = isOpenClassCuadrante(prefClass);
           if (!isPrefOpen || !isRegularOrUnlimited || currentMinutes < endMin) {
             const timing = resolveClassTiming(prefClass.hora_inicio, prefClass.hora_fin);
             return {
@@ -1822,7 +1821,7 @@ export async function resolveClassForCheckIn(
       }
 
       if (candidate) {
-        const isCandidateOpen = (candidate.nombre_clase || "").toUpperCase().includes("OPEN") || candidate.tipo_clase === "Open Class";
+        const isCandidateOpen = isOpenClassCuadrante(candidate);
         const timing = resolveClassTiming(candidate.hora_inicio, candidate.hora_fin);
         return {
           claseId: candidate.id,
@@ -1895,14 +1894,11 @@ export async function reconcileBonoConsumptionOnCheckIn(
       if (!isDefaultOC) {
         const { data: clRow } = await supabase
           .from("clases_cuadrante")
-          .select("nombre_clase")
+          .select("id, nombre_clase, profesor")
           .eq("id", normId)
           .maybeSingle();
-        if (clRow && clRow.nombre_clase) {
-          const upper = clRow.nombre_clase.toUpperCase();
-          if (!upper.includes("OPEN") && !upper.includes("FORMACI")) {
-            return { deducted: false, newBalance: student.clases_restantes ?? null };
-          }
+        if (clRow && !isOpenClassCuadrante(clRow)) {
+          return { deducted: false, newBalance: student.clases_restantes ?? null };
         }
       }
     }

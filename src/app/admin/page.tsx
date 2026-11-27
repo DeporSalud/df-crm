@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, useEffect, useRef, useMemo, useCallback } from "react";
+import Link from "next/link";
 import TopHeader from "@/components/layout/TopHeader";
 import { useSede } from "@/context/SedeContext";
 import { supabase } from "@/lib/supabase/client";
@@ -14,8 +15,9 @@ import { isRegularClassStudent, isTeacherProfile, calculateBonoExpirationDate } 
 import { getEndOfDayMadrid } from "@/lib/timezones";
 import { 
   Calendar, Users, Clock, Sparkles, CheckCircle2, ChevronRight, 
-  CalendarDays, Flame, Building2, Edit3, Camera 
+  CalendarDays, Flame, Building2, Edit3, Camera, UserPlus
 } from "lucide-react";
+import { isOpenClassCuadrante } from "@/lib/classScheduleUtils";
 import {
   getUpcomingCalendarDates,
   createCalendarDayFromISO,
@@ -374,18 +376,13 @@ export default function AdminDashboardRecepcion() {
 
       const { data: dbOpenClasses } = await supabase
         .from("clases_cuadrante")
-        .select("*")
-        .in("sede", ["castilla", "alcorcon"]);
+        .select("*");
 
       let openList: any[] = [];
       if (dbOpenClasses && dbOpenClasses.length > 0) {
         openList = dbOpenClasses.filter((c: any) => {
-          if (normalizeSede(c.sede) !== "castilla") return false;
-          const nameUpper = (c.nombre_clase || "").toUpperCase();
           return (
-            c.tipo_clase === "Open Class" || 
-            nameUpper.includes("OPEN CLASS") || 
-            nameUpper.includes("FORMACI") ||
+            isOpenClassCuadrante(c) ||
             DEFAULT_STUDIO2_OPEN_CLASSES.some(d => d.id === c.id)
           );
         });
@@ -931,6 +928,17 @@ export default function AdminDashboardRecepcion() {
         title="Dashboard & Recepción" 
         subtitle="Control de accesos en tiempo real, validación QR/NFC y estado de ocupación" 
       />
+
+      {/* Acceso Rápido de Mostrador: Alta de Nuevo Alumno */}
+      <div className="flex flex-wrap items-center justify-end gap-2.5 -mt-2">
+        <Link
+          href="/admin/alumnos?nuevo=1"
+          className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-[var(--color-primary)] hover:bg-[var(--color-primary-hover)] text-white text-xs font-bold shadow-lg shadow-[var(--color-primary)]/20 transition-all active:scale-95"
+        >
+          <UserPlus size={15} />
+          <span>Nuevo Alumno (Alta en Recepción)</span>
+        </Link>
+      </div>
 
       {/* ========================================================================= */}
       {/* CENTRO DE TAREAS PENDIENTES DE RECEPCIÓN & ADMINISTRACIÓN (PROMINENTE)   */}

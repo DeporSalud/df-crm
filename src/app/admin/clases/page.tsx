@@ -5,7 +5,7 @@ import Link from "next/link";
 import { supabase } from "@/lib/supabase/client";
 import { useSede } from "@/context/SedeContext";
 import { subscribeSyncEvent, publishSyncEvent } from "@/lib/syncEventBus";
-import { Users, Search, Trash2, Edit3, Sparkles, Clock, Calendar, CalendarDays, AlertCircle, CheckCircle2, AlertTriangle, RefreshCw, KeyRound } from "lucide-react";
+import { Users, Search, Trash2, Edit3, Sparkles, Clock, Calendar, CalendarDays, AlertCircle, CheckCircle2, AlertTriangle, RefreshCw, KeyRound, Flame } from "lucide-react";
 import AppModal, { ModalState } from "@/components/AppModal";
 import OpenClassAsistentesModal from "@/components/OpenClassAsistentesModal";
 import {
@@ -20,6 +20,7 @@ import {
   formatLongSpanishDate,
   isSingleDateClassExpired,
   extractDateISO,
+  isOpenClassCuadrante,
 } from "@/lib/classScheduleUtils";
 import { 
   syncReservasFromSupabase, 
@@ -95,13 +96,10 @@ const getDayOrder = (day: string) => {
 };
 
 // Helper function para detectar si una clase es Open Class o Formación Rotativa
-const isClassOpenClass = (c?: { nombre_clase?: string; tipo_clase?: string; id?: string } | null): boolean => {
+const isClassOpenClass = (c?: { nombre_clase?: string; tipo_clase?: string; profesor?: string; id?: string } | null): boolean => {
   if (!c) return false;
-  const nameUpper = (c.nombre_clase || "").toUpperCase();
   return (
-    nameUpper.includes("OPEN") ||
-    nameUpper.includes("FORMACI") ||
-    (c as any).tipo_clase === "Open Class" ||
+    isOpenClassCuadrante(c) ||
     Boolean(c.id && DEFAULT_STUDIO2_OPEN_CLASSES.some(def => def.id === c.id)) ||
     Boolean(c.id && LEGACY_ID_MAP[c.id])
   );
@@ -364,6 +362,7 @@ export default function ClasesPage() {
   };
 
   const [formData, setFormData] = useState(initialFormState);
+  const [classModality, setClassModality] = useState<"regular" | "open_class">("regular");
   const [scheduleMode, setScheduleMode] = useState<ClassScheduleMode>("semanal");
   const [fechaUnica, setFechaUnica] = useState<string>("");
   const [profesoresPorFecha, setProfesoresPorFecha] = useState<Record<string, string>>({});
@@ -520,14 +519,20 @@ export default function ClasesPage() {
     setIsEditing(false);
     setEditingId(null);
     const defaultNextMonday = getUpcomingDatesForDayOfWeek("LUNES", 1)[0]?.dateISO || getTodayISO();
+    const defaultIsOpen = classTypeFilter === "openclass";
+    setClassModality(defaultIsOpen ? "open_class" : "regular");
     setScheduleMode("semanal");
     setFechaUnica(defaultNextMonday);
     setProfesoresPorFecha({});
     setExtraCustomDate("");
     setFormData({
       ...initialFormState,
-      sede: activeSede !== "consolidado" ? (isStudio1(activeSede) ? "tejar" : "castilla") : "tejar",
-      aforo_maximo: 15
+      sede: defaultIsOpen
+        ? "castilla"
+        : activeSede !== "consolidado"
+        ? (isStudio1(activeSede) ? "tejar" : "castilla")
+        : "tejar",
+      aforo_maximo: defaultIsOpen ? 20 : 15
     });
     setIsModalOpen(true);
   };
@@ -537,6 +542,7 @@ export default function ClasesPage() {
     const nextOccurrence = getUpcomingDatesForDayOfWeek(clase.dia_semana, 1)[0]?.dateISO || getTodayISO();
     setIsEditing(true);
     setEditingId(clase.id);
+    setClassModality(isClassOpenClass(clase) ? "open_class" : "regular");
     setScheduleMode(parsed.mode);
     setFechaUnica(parsed.fechaUnica || nextOccurrence);
     setProfesoresPorFecha(parsed.porFecha || {});
@@ -558,6 +564,7 @@ export default function ClasesPage() {
     const nextOccurrence = getUpcomingDatesForDayOfWeek(clase.dia_semana, 1)[0]?.dateISO || getTodayISO();
     setIsEditing(true);
     setEditingId(clase.id);
+    setClassModality(isClassOpenClass(clase) ? "open_class" : "regular");
     setScheduleMode("por_semana");
     setFechaUnica(parsed.fechaUnica || nextOccurrence);
     setProfesoresPorFecha(parsed.porFecha || {});
@@ -665,7 +672,8 @@ export default function ClasesPage() {
       mode: scheduleMode,
       baseProfesor: formData.profesor,
       fechaUnica: scheduleMode === "fecha_unica" ? fechaUnica : undefined,
-      porFecha: scheduleMode === "por_semana" ? profesoresPorFecha : undefined
+      porFecha: scheduleMode === "por_semana" ? profesoresPorFecha : undefined,
+      isOpenClass: classModality === "open_class",
     });
 
     const candidatePayload = {
@@ -1578,6 +1586,59 @@ export default function ClasesPage() {
             </div>
             
             <form onSubmit={handleSaveClase} className="space-y-4">
+              {/* Selector unificado Curso Regular vs Open Class (Sincronizado con App Alumnos y Profesores) */}
+              <div>
+                <label className="block text-xs font-semibold text-[var(--color-text-secondary)] mb-1.5">
+                  Modalidad de Clase / Reserva *
+                </label>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setClassModality("regular")}
+                    className={`p-2.5 rounded-xl border text-left transition-all cursor-pointer ${
+                      classModality === "regular"
+                        ? "bg-[var(--color-primary)]/15 border-[var(--color-primary)] text-white shadow-sm"
+                        : "bg-[var(--color-bg)] border-[var(--color-border)] text-slate-300 hover:border-slate-500"
+                    }`}
+                  >
+                    <div className="text-xs font-bold flex items-center gap-1.5">
+                      <Users size={13} className={classModality === "regular" ? "text-[var(--color-primary)]" : "text-slate-400"} />
+                      <span>Curso Regular</span>
+                    </div>
+                    <span className="text-[10px] text-slate-400 block mt-0.5 leading-snug">
+                      Grupo mensual con plaza fija
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setClassModality("open_class");
+                      if (!isEditing) {
+                        setFormData((prev) => ({
+                          ...prev,
+                          sede: "castilla",
+                          aforo_maximo: prev.aforo_maximo === 15 ? 20 : prev.aforo_maximo,
+                        }));
+                      }
+                    }}
+                    className={`p-2.5 rounded-xl border text-left transition-all cursor-pointer ${
+                      classModality === "open_class"
+                        ? "bg-amber-500/15 border-amber-400 text-white shadow-sm"
+                        : "bg-[var(--color-bg)] border-[var(--color-border)] text-slate-300 hover:border-slate-500"
+                    }`}
+                  >
+                    <div className="text-xs font-bold flex items-center gap-1.5">
+                      <Flame size={13} className={classModality === "open_class" ? "text-amber-400" : "text-slate-400"} />
+                      <span>Open Class (Reservable en App)</span>
+                    </div>
+                    <span className="text-[10px] text-slate-400 block mt-0.5 leading-snug">
+                      Reserva libre por sesión con Bono
+                    </span>
+                  </button>
+                </div>
+              </div>
+
               {/* Selector de Modalidad de Programación (Petición Recepción / Lucía) */}
               <div>
                 <label className="block text-xs font-semibold text-[var(--color-text-secondary)] mb-1.5">

@@ -12,6 +12,7 @@ export interface ParsedClassSchedule {
   baseProfesor: string;
   fechaUnica?: string;
   porFecha: Record<string, string>;
+  isOpenClass?: boolean;
 }
 
 const DIAS_SEMANA_INDEX: Record<string, number> = {
@@ -160,12 +161,14 @@ export function parseClassSchedule(rawProfesor?: string | null): ParsedClassSche
   try {
     const parsed = JSON.parse(jsonPart);
     const modeRaw = parsed?.m;
+    const ocFlag = typeof parsed?.oc === "boolean" ? parsed.oc : undefined;
     if (modeRaw === "fecha_unica" && typeof parsed?.d === "string" && extractDateISO(parsed.d)) {
       return {
         mode: "fecha_unica",
         baseProfesor: cleanVisible || String(parsed?.b || "").trim(),
         fechaUnica: extractDateISO(parsed.d),
         porFecha: {},
+        ...(ocFlag !== undefined ? { isOpenClass: ocFlag } : {}),
       };
     }
     if (modeRaw === "por_semana" && parsed?.f && typeof parsed.f === "object") {
@@ -182,6 +185,15 @@ export function parseClassSchedule(rawProfesor?: string | null): ParsedClassSche
         mode: Object.keys(porFecha).length > 0 ? "por_semana" : "semanal",
         baseProfesor: base || Object.values(porFecha)[0] || "",
         porFecha,
+        ...(ocFlag !== undefined ? { isOpenClass: ocFlag } : {}),
+      };
+    }
+    if (ocFlag !== undefined) {
+      return {
+        mode: "semanal",
+        baseProfesor: cleanVisible || String(parsed?.b || "").trim(),
+        porFecha: {},
+        isOpenClass: ocFlag,
       };
     }
   } catch {
@@ -196,8 +208,10 @@ export function encodeClassSchedule(params: {
   baseProfesor: string;
   fechaUnica?: string;
   porFecha?: Record<string, string>;
+  isOpenClass?: boolean;
 }): string {
   const cleanBase = stripScheduleMarker(params.baseProfesor).toUpperCase().trim();
+  const ocPart = typeof params.isOpenClass === "boolean" ? { oc: params.isOpenClass } : {};
 
   if (params.mode === "fecha_unica") {
     const cleanDate = extractDateISO(params.fechaUnica);
@@ -206,7 +220,11 @@ export function encodeClassSchedule(params: {
       return `${teacher}${DF_SCHEDULE_MARKER}${JSON.stringify({
         m: "fecha_unica",
         d: cleanDate,
+        ...ocPart,
       })}`;
+    }
+    if (typeof params.isOpenClass === "boolean") {
+      return `${cleanBase}${DF_SCHEDULE_MARKER}${JSON.stringify({ m: "semanal", ...ocPart })}`;
     }
     return cleanBase;
   }
@@ -230,8 +248,13 @@ export function encodeClassSchedule(params: {
         m: "por_semana",
         b: fallbackBase,
         f: mapObj,
+        ...ocPart,
       })}`;
     }
+  }
+
+  if (typeof params.isOpenClass === "boolean") {
+    return `${cleanBase}${DF_SCHEDULE_MARKER}${JSON.stringify({ m: "semanal", ...ocPart })}`;
   }
 
   return cleanBase;
@@ -304,4 +327,45 @@ export function getAllTeachersInSchedule(claseOrRawProf: any): string[] {
     if (t) set.add(t);
   }
   return Array.from(set);
+}
+
+export const OPEN_CLASS_CANONICAL_IDS = new Set<string>([
+  "71b12578-d254-4354-bb1c-e0ebfd0178aa",
+  "1ee1eefb-7f1a-4423-ac6a-04030c5c0282",
+  "85165dff-e126-4d32-90d4-2212c2fbb244",
+  "1d7df61b-a65e-4f35-82b2-3d34242abb87",
+  "6a374f52-f6d8-447c-be48-e8fe3eca8faf",
+  "39807014-ee30-4112-99cf-6b361c820834",
+  "oc_lunes_1",
+  "oc_lunes_2",
+  "oc_martes_1",
+  "oc_miercoles_1",
+  "oc_miercoles_2",
+  "oc_jueves_1",
+]);
+
+/**
+ * Determina de forma canónica y unificada (Admin, Alumnos y Profesores) si una clase
+ * del cuadrante es una Open Class / Formación Rotativa reservable por sesión.
+ */
+export function isOpenClassCuadrante(clase?: any): boolean {
+  if (!clase) return false;
+  const sched = parseClassSchedule(extractRawProfesor(clase));
+  if (typeof sched.isOpenClass === "boolean") {
+    return sched.isOpenClass;
+  }
+  const idClean = String(clase.id || "").trim();
+  if (idClean && (OPEN_CLASS_CANONICAL_IDS.has(idClean) || OPEN_CLASS_CANONICAL_IDS.has(idClean.toLowerCase()))) {
+    return true;
+  }
+  const tipoUpper = String(clase.tipo_clase || "").toUpperCase().trim();
+  if (tipoUpper.includes("OPEN")) {
+    return true;
+  }
+  const nameUpper = String(clase.nombre_clase || "").toUpperCase();
+  return (
+    nameUpper.includes("OPEN") ||
+    nameUpper.includes("FORMACI") ||
+    nameUpper.includes("ROTAT")
+  );
 }

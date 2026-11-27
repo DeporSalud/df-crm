@@ -36,6 +36,7 @@ import {
   isRegularClassStudent, 
   isTeacherProfile, 
   isMatriculaValidForCurrentSeason,
+  isStudentMatriculaExenta,
   calculateBonoExpirationDate
 } from "@/lib/matriculaService";
 import { getEndOfDayMadrid } from "@/lib/timezones";
@@ -90,12 +91,14 @@ export default function GlobalCobroModal() {
         if (student.sede === "castilla" || student.sede === "tejar") {
           setFormSede(student.sede);
         }
+        setIsMatriculaExenta(isStudentMatriculaExenta(student));
       } else {
         setSelectedStudent(null);
         setSearchStudentInput("");
         setFormConcepto("Mensualidad Regular (Cuota Alumno)");
         setFormCategoria("mensualidad");
         setFormImporte(21);
+        setIsMatriculaExenta(false);
       }
       setFormMetodo("Efectivo");
       setFormNotas("");
@@ -144,6 +147,7 @@ export default function GlobalCobroModal() {
   const handleSelectStudent = (st: any) => {
     setSelectedStudent(st);
     setSearchStudentInput(st.nombre_completo);
+    setIsMatriculaExenta(isStudentMatriculaExenta(st));
     if (st.sede === "castilla" || st.sede === "tejar") {
       setFormSede(st.sede);
     }
