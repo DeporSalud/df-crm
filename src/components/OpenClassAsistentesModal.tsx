@@ -690,13 +690,14 @@ export default function OpenClassAsistentesModal({
         sede: "Studio 2 Paseo Castilla"
       });
 
+      const cleanMotivo = cortesiaMotivo.replace(/\s*\(0[,.]?0*\s*€\)\s*$/i, "").trim();
       playSound(true);
       setStatusMessage({
         type: "success",
         text:
           toEnroll.length === 1
-            ? `✓ ${toEnroll[0].nombre_completo} inscrito/a gratis (0,00 € · ${cortesiaMotivo}) en ${formattedDate}.`
-            : `✓ ${toEnroll.length} alumnos inscritos gratis (0,00 € · ${cortesiaMotivo}) en ${formattedDate}. Aforo actualizado.`
+            ? `✓ ${toEnroll[0].nombre_completo} inscrito/a gratis (0,00 € · ${cleanMotivo}) en ${formattedDate}.`
+            : `✓ ${toEnroll.length} alumnos inscritos gratis (0,00 € · ${cleanMotivo}) en ${formattedDate}. Aforo actualizado.`
       });
 
       setSelectedCortesiaStudents([]);
@@ -1153,36 +1154,36 @@ export default function OpenClassAsistentesModal({
           {/* Enrollment Drawer: Supports "Gratis / Recuperación (0 €)" (any student, multi-select, 0€) & "Con Bono (-1 clase)" */}
           {isAddingStudent && (
             <div className="mx-5 mb-4 p-4 rounded-2xl bg-[var(--color-bg)] border border-emerald-500/35 space-y-3.5 animate-in slide-in-from-top-2 duration-200 shadow-lg">
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 pb-2.5 border-b border-[var(--color-border)]">
-                <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-[var(--color-bg-card)] border border-[var(--color-border)] w-full sm:w-auto">
+              <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-2.5 pb-2.5 border-b border-[var(--color-border)]">
+                <div className="flex flex-col sm:flex-row gap-1.5 p-1 rounded-xl bg-[var(--color-bg-card)] border border-[var(--color-border)] w-full sm:w-auto">
                   <button
                     type="button"
                     onClick={() => setAddMode("cortesia")}
-                    className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center justify-center gap-1.5 whitespace-nowrap ${
+                    className={`px-3.5 py-2 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center justify-center gap-1.5 whitespace-nowrap ${
                       addMode === "cortesia"
                         ? "bg-emerald-500 text-slate-950 shadow-sm"
                         : "text-[var(--color-text-secondary)] hover:text-[var(--color-text-title)]"
                     }`}
                   >
-                    <Gift size={13} />
+                    <Gift size={13} className="shrink-0" />
                     <span>Gratis / Recuperación (0 €)</span>
                   </button>
                   <button
                     type="button"
                     onClick={() => setAddMode("bono")}
-                    className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center justify-center gap-1.5 whitespace-nowrap ${
+                    className={`px-3.5 py-2 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center justify-center gap-1.5 whitespace-nowrap ${
                       addMode === "bono"
                         ? "bg-[var(--color-primary)] text-white shadow-sm"
                         : "text-[var(--color-text-secondary)] hover:text-[var(--color-text-title)]"
                     }`}
                   >
-                    <UserPlus size={13} />
+                    <UserPlus size={13} className="shrink-0" />
                     <span>Con Bono (-1 clase)</span>
                   </button>
                 </div>
 
-                <div className="flex items-center justify-between sm:justify-end gap-2">
-                  <span className={`text-[11px] font-bold px-2.5 py-1 rounded-lg border whitespace-nowrap ${
+                <div className="flex items-center justify-between lg:justify-end gap-2 min-w-0">
+                  <span className={`text-[11px] font-bold px-2.5 py-1 rounded-lg border leading-snug ${
                     addMode === "cortesia"
                       ? "bg-emerald-500/15 text-emerald-400 border-emerald-500/30"
                       : "bg-cyan-500/15 text-cyan-300 border-cyan-500/30"
@@ -1194,7 +1195,7 @@ export default function OpenClassAsistentesModal({
                   <button
                     type="button"
                     onClick={() => setIsAddingStudent(false)}
-                    className="p-1 rounded-lg text-slate-400 hover:text-white cursor-pointer"
+                    className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800/70 cursor-pointer shrink-0"
                     aria-label="Cerrar panel de inscripción"
                   >
                     <X size={15} />

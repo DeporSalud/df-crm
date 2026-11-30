@@ -1654,13 +1654,13 @@ export default function AdminVentajasPage() {
                     setBonoFormPrecio(0);
                     setBonoRegistrarCobro(false);
                   }}
-                  className={`py-2 px-3 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                  className={`py-2 px-3 rounded-lg text-xs font-bold transition-all cursor-pointer whitespace-nowrap ${
                     Number(bonoFormPrecio) === 0
                       ? "bg-emerald-500 text-slate-950 shadow-sm"
                       : "text-slate-300 hover:text-white"
                   }`}
                 >
-                  Cortesía / Recuperación (0,00 €)
+                  Cortesía / Recuperación (0 €)
                 </button>
                 <button
                   type="button"
@@ -1808,8 +1808,8 @@ export default function AdminVentajasPage() {
                     }}
                     className="w-full px-3 py-2 bg-[var(--color-bg)] border border-[var(--color-border)] rounded-xl text-white font-semibold outline-none cursor-pointer"
                   >
-                    <option value="Clase Suelta Cortesía / Recuperación (0 €)">Clase Suelta Cortesía / Recuperación (0,00 €)</option>
-                    <option value="Bono Recuperación / Cortesía (0 €)">Bono Recuperación / Cortesía (0,00 €)</option>
+                    <option value="Clase Suelta Cortesía / Recuperación (0 €)">1 Clase Cortesía (0,00 €)</option>
+                    <option value="Bono Recuperación / Cortesía (0 €)">Bono Recuperación (0,00 €)</option>
                     <option value="Clase Suelta Open Class">Clase Suelta Open Class (15,00 €)</option>
                     <option value="Bono 4 Clases">Bono 4 Clases (45,00 €)</option>
                     <option value="Bono 8 Clases">Bono 8 Clases (57,00 €)</option>
