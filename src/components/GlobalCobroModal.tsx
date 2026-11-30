@@ -39,6 +39,7 @@ import {
   isStudentMatriculaExenta,
   calculateBonoExpirationDate
 } from "@/lib/matriculaService";
+import { upsertStudentBonoMetaInDireccion } from "@/lib/teacherRegistryService";
 import { getEndOfDayMadrid } from "@/lib/timezones";
 import { publishSyncEvent } from "@/lib/syncEventBus";
 import { logActivity } from "@/lib/activityLogger";
@@ -135,7 +136,7 @@ export default function GlobalCobroModal() {
         setFormImporte(21);
         setFormConcepto("Mensualidad Regular (Cuota Alumno)");
       }
-    } else if (config.importeSugerido) {
+    } else if (config.importeSugerido !== undefined) {
       setFormImporte(config.importeSugerido);
       setFormConcepto(config.titulo);
     } else {
@@ -161,25 +162,28 @@ export default function GlobalCobroModal() {
   // Submit Cobro
   const handleSubmitCobro = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (formImporte <= 0 && formConcepto.trim() === "") return;
+    const numericImporte = Number.isFinite(Number(formImporte)) ? Math.max(0, Number(formImporte)) : 0;
+    if (numericImporte <= 0 && formConcepto.trim() === "") return;
 
     const nombrePagador = selectedStudent ? selectedStudent.nombre_completo : (searchStudentInput.trim() || "Cliente Mostrador");
 
     const notasFinal = (isMatriculaExenta ? "[Matrícula Exenta por Dirección] " : "") + (formNotas.trim() || "");
 
-    const nuevo = registrarNuevoPago({
-      alumno_id: selectedStudent?.id,
-      alumno_nombre: nombrePagador,
-      alumno_dni: selectedStudent?.dni,
-      alumno_telefono: selectedStudent?.telefono,
-      concepto: formConcepto.trim() || "Cobro Mostrador",
-      categoria: formCategoria,
-      importe: Number(formImporte),
-      metodo_pago: formMetodo,
-      sede: formSede,
-      atendido_por: formSede === "tejar" ? "Recepción Studio 1" : "Recepción Studio 2",
-      notas: notasFinal.trim() || undefined
-    });
+    const nuevo = numericImporte > 0
+      ? registrarNuevoPago({
+          alumno_id: selectedStudent?.id,
+          alumno_nombre: nombrePagador,
+          alumno_dni: selectedStudent?.dni,
+          alumno_telefono: selectedStudent?.telefono,
+          concepto: formConcepto.trim() || "Cobro Mostrador",
+          categoria: formCategoria,
+          importe: numericImporte,
+          metodo_pago: formMetodo,
+          sede: formSede,
+          atendido_por: formSede === "tejar" ? "Recepción Studio 1" : "Recepción Studio 2",
+          notas: notasFinal.trim() || undefined
+        })
+      : null;
 
     if (selectedStudent?.id) {
       let addClasses = 0;
@@ -220,8 +224,22 @@ export default function GlobalCobroModal() {
         const validPreviousClasses = isCurrentExpired ? 0 : Math.max(0, rawCur);
 
         updatePayload.clases_restantes = addClasses >= 999 ? 999 : validPreviousClasses + addClasses;
-        updatePayload.plan_activo = formConcepto.trim();
+        if (!isRegular) {
+          updatePayload.plan_activo = numericImporte === 0 && !lower.includes("cortes") && !lower.includes("recupera")
+            ? `${formConcepto.trim()} (0 €)`
+            : formConcepto.trim();
+        }
         updatePayload.creado_en = new Date().toISOString();
+        const nextDir = upsertStudentBonoMetaInDireccion(baseStudent?.direccion, {
+          ultimo_importe: numericImporte,
+          es_cortesia: numericImporte === 0,
+          tipo_bono: formConcepto.trim(),
+          total_clases: addClasses,
+          fecha: updatePayload.creado_en,
+        });
+        if (nextDir !== null) {
+          updatePayload.direccion = nextDir;
+        }
       }
 
       if (needsMatriculaActivation || isMatriculaPayment) {

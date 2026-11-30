@@ -2,9 +2,9 @@
 
 import React, { useState, useEffect, useMemo } from "react";
 import { 
-  X, Users, UserCheck, Calendar, Clock, MapPin, 
-  Search, AlertCircle, CheckCircle2, UserPlus, Phone, 
-  Mail, ShieldAlert, Sparkles, RefreshCw, AlertTriangle
+  X, Users, UserCheck, Calendar, Clock, 
+  Search, CheckCircle2, UserPlus, 
+  Sparkles, RefreshCw, AlertTriangle, Gift
 } from "lucide-react";
 import { supabase } from "@/lib/supabase/client";
 import { 
@@ -14,11 +14,12 @@ import {
   cancelarReservaOpenClass, 
   confirmarAsistenciaReservaOpenClass,
   getReservasPorClaseYSesion,
-  getReservasAlumno,
   crearReservaOpenClass,
   isAlumnoReservadoEnSesion,
   normalizeClaseId,
   getUpcomingSessionsForClass,
+  getNextUpcomingSessionDate,
+  createCalendarDayFromISO,
   getSesionReservasCount,
   syncReservasFromSupabase,
   isReservaCancelable,
@@ -27,11 +28,16 @@ import {
   normalizeSede,
   isSesionSuspendida,
   suspenderSesionManualmente,
-  reactivarSesionSuspendida
+  reactivarSesionSuspendida,
+  DEFAULT_STUDIO2_OPEN_CLASSES,
+  isCortesiaOpenClassTimestamp,
+  buildOpenClassSessionTimestamp
 } from "@/lib/openClassService";
 import { publishSyncEvent } from "@/lib/syncEventBus";
 import { logActivity } from "@/lib/activityLogger";
-import { getTeacherForClassDate } from "@/lib/classScheduleUtils";
+import { getTeacherForClassDate, isOpenClassCuadrante } from "@/lib/classScheduleUtils";
+import { studentMatchesSearchQuery } from "@/lib/identityUtils";
+import { isPilatesProfile } from "@/lib/pilatesService";
 
 interface OpenClassAsistentesModalProps {
   isOpen: boolean;
@@ -39,6 +45,9 @@ interface OpenClassAsistentesModalProps {
   clase: any | null;
   calendarDay?: CalendarDayItem | null;
   onReservationChanged?: () => void;
+  initialAddMode?: "cortesia" | "bono" | null;
+  allowClassSwitch?: boolean;
+  openClassesCatalog?: any[];
 }
 
 export default function OpenClassAsistentesModal({
@@ -46,42 +55,137 @@ export default function OpenClassAsistentesModal({
   onClose,
   clase,
   calendarDay,
-  onReservationChanged
+  onReservationChanged,
+  initialAddMode = null,
+  allowClassSwitch = false,
+  openClassesCatalog
 }: OpenClassAsistentesModalProps) {
+  const [catalogClasses, setCatalogClasses] = useState<any[]>(openClassesCatalog || []);
+  const [selectedClaseOverride, setSelectedClaseOverride] = useState<any | null>(null);
+  const activeClase = selectedClaseOverride || clase || (catalogClasses.length > 0 ? catalogClasses[0] : null);
+
   const [reservas, setReservas] = useState<OpenClassReserva[]>([]);
   const [searchTerm, setSearchTerm] = useState("");
   const [statusMessage, setStatusMessage] = useState<{ type: "success" | "error"; text: string } | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [cancellingId, setCancellingId] = useState<string | null>(null);
 
-  // Manual Add Student to session state
+  // Manual Add Student to session state (supports both "cortesia" 0€ multi-select and "bono" -1 class)
   const [isAddingStudent, setIsAddingStudent] = useState(false);
+  const [addMode, setAddMode] = useState<"cortesia" | "bono">("cortesia");
+  const [cortesiaMotivo, setCortesiaMotivo] = useState("Recuperación clase pospuesta (0 €)");
   const [addSearch, setAddSearch] = useState("");
-  const [addSearchResults, setAddSearchResults] = useState<any[]>([]);
+  const [allDirectoryStudents, setAllDirectoryStudents] = useState<any[]>([]);
   const [selectedStudentToAdd, setSelectedStudentToAdd] = useState<any | null>(null);
+  const [selectedCortesiaStudents, setSelectedCortesiaStudents] = useState<any[]>([]);
   const [isSubmittingAdd, setIsSubmittingAdd] = useState(false);
 
-  // Generate upcoming sessions for this Open Class
-  const availableSessions = useMemo(() => {
-    if (!clase) return [];
-    return getUpcomingSessionsForClass(clase, 8, "2026-09-14");
-  }, [clase?.id, clase?.dia_semana]);
+  // Sync catalog of Open Classes when class switching is enabled or clase is initially null
+  useEffect(() => {
+    if (!isOpen) return;
+    setSelectedClaseOverride(null);
+    if (openClassesCatalog && openClassesCatalog.length > 0) {
+      setCatalogClasses(openClassesCatalog);
+      return;
+    }
+    if (allowClassSwitch || !clase) {
+      supabase
+        .from("clases_cuadrante")
+        .select("*")
+        .then(({ data }) => {
+          const ocList = (data || []).filter(
+            (c: any) =>
+              isOpenClassCuadrante(c) ||
+              DEFAULT_STUDIO2_OPEN_CLASSES.some((d) => d.id === c.id)
+          );
+          setCatalogClasses(ocList.length > 0 ? ocList : DEFAULT_STUDIO2_OPEN_CLASSES);
+        });
+    }
+  }, [isOpen, clase?.id, allowClassSwitch, openClassesCatalog]);
+
+  // Preload full Escuela de Baile student directory once when modal opens for instant accent-tolerant search (including students who never bought a bono!)
+  useEffect(() => {
+    if (!isOpen) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const [chunk1, chunk2] = await Promise.all([
+          supabase
+            .from("alumnos")
+            .select("id, nombre_completo, dni, telefono, email, plan_activo, clases_restantes, sede, estado, direccion")
+            .neq("sede", "pilates")
+            .range(0, 999),
+          supabase
+            .from("alumnos")
+            .select("id, nombre_completo, dni, telefono, email, plan_activo, clases_restantes, sede, estado, direccion")
+            .neq("sede", "pilates")
+            .range(1000, 2499)
+        ]);
+        if (cancelled) return;
+        const combined = [...(chunk1.data || []), ...(chunk2.data || [])].filter(
+          (s: any) => !isPilatesProfile(s)
+        );
+        setAllDirectoryStudents(combined);
+      } catch {
+        // Fallback handled dynamically
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen]);
+
+  // Generate upcoming 12 weekly sessions for this Open Class (covers ~3 months ahead including Dec 17 2026 & Jan/Feb 2027)
+  const baseAvailableSessions = useMemo(() => {
+    if (!activeClase) return [];
+    return getUpcomingSessionsForClass(activeClase, 12);
+  }, [activeClase?.id, activeClase?.dia_semana, activeClase?.profesor]);
 
   const [activeCalendarDay, setActiveCalendarDay] = useState<CalendarDayItem | null>(calendarDay || null);
 
+  // Merge activeCalendarDay into pills if a custom date was chosen via <input type="date">
+  const availableSessions = useMemo(() => {
+    if (!activeCalendarDay) return baseAvailableSessions;
+    const exists = baseAvailableSessions.some((s) => s.dateISO === activeCalendarDay.dateISO);
+    if (exists) return baseAvailableSessions;
+    return [...baseAvailableSessions, activeCalendarDay].sort((a, b) =>
+      a.dateISO.localeCompare(b.dateISO)
+    );
+  }, [baseAvailableSessions, activeCalendarDay]);
+
   // Keep activeCalendarDay in sync with props or select today/upcoming session
   useEffect(() => {
-    if (!isOpen || !clase) return;
-    if (calendarDay) {
+    if (!isOpen || !activeClase) return;
+    if (calendarDay && !selectedClaseOverride) {
       setActiveCalendarDay(calendarDay);
-    } else if (availableSessions.length > 0) {
+    } else if (baseAvailableSessions.length > 0) {
       const todayISO = getTodayISO();
-      const todayOrUpcoming = availableSessions.find(s => s.dateISO >= todayISO);
-      setActiveCalendarDay(todayOrUpcoming || availableSessions[0]);
+      const todayOrUpcoming = baseAvailableSessions.find((s) => s.dateISO >= todayISO);
+      setActiveCalendarDay(todayOrUpcoming || baseAvailableSessions[0]);
+    } else {
+      const nextISO = getNextUpcomingSessionDate(activeClase);
+      setActiveCalendarDay(createCalendarDayFromISO(nextISO));
     }
-  }, [isOpen, clase?.id, calendarDay?.dateISO, availableSessions]);
+  }, [isOpen, activeClase?.id, calendarDay?.dateISO, selectedClaseOverride, baseAvailableSessions]);
 
-  const currentCalendarDay = activeCalendarDay || calendarDay || (availableSessions.length > 0 ? availableSessions[0] : null);
+  // Auto-open add drawer when triggered via "Inscribir Gratis (0 €)" shortcut
+  useEffect(() => {
+    if (!isOpen) return;
+    if (initialAddMode === "cortesia" || initialAddMode === "bono") {
+      setAddMode(initialAddMode);
+      setIsAddingStudent(true);
+    } else {
+      setIsAddingStudent(false);
+    }
+    setSelectedStudentToAdd(null);
+    setSelectedCortesiaStudents([]);
+    setAddSearch("");
+  }, [isOpen, initialAddMode]);
+
+  const currentCalendarDay =
+    activeCalendarDay ||
+    calendarDay ||
+    (availableSessions.length > 0 ? availableSessions[0] : null);
 
   // Confirmation dialog for cancellation
   const [confirmCancelModal, setConfirmCancelModal] = useState<{
@@ -104,21 +208,19 @@ export default function OpenClassAsistentesModal({
   const [isSuspending, setIsSuspending] = useState(false);
 
   const isCurrentSessionSuspended = Boolean(
-    clase && currentCalendarDay && isSesionSuspendida(clase.id, currentCalendarDay.dateISO)
+    activeClase && currentCalendarDay && isSesionSuspendida(activeClase.id, currentCalendarDay.dateISO)
   );
 
   const loadReservas = async () => {
-    if (!clase || !currentCalendarDay) return;
+    if (!activeClase || !currentCalendarDay) return;
     setIsLoading(true);
     
-    // Sync latest data from Supabase
     await syncReservasFromSupabase();
 
-    const classUUID = normalizeClaseId(clase.id);
+    const classUUID = normalizeClaseId(activeClase.id);
     const dateISO = currentCalendarDay.dateISO;
 
     try {
-      // Query Supabase directly for 100% live consistency in reception
       const { data: directAc, error: directAcErr } = await supabase
         .from("alumnos_clases")
         .select(`
@@ -153,6 +255,7 @@ export default function OpenClassAsistentesModal({
         const directList: OpenClassReserva[] = directAc.map((row: any) => {
           const a = row.alumnos || {};
           const isAttended = attendedSet.has(row.alumno_id);
+          const isCortesia = isCortesiaOpenClassTimestamp(row.asignado_en);
           return {
             id: row.id && String(row.id).startsWith("res_") ? row.id : `res_sb_${row.alumno_id}_${classUUID}_${dateISO}`,
             alumno_id: row.alumno_id,
@@ -160,20 +263,23 @@ export default function OpenClassAsistentesModal({
             alumno_email: a.email || "",
             alumno_telefono: a.telefono || "",
             alumno_dni: a.dni || "",
-            alumno_plan: a.plan_activo || "Bono Open Class",
+            alumno_plan: isCortesia
+              ? "Cortesía / Recuperación (0 €)"
+              : (a.plan_activo || "Bono Open Class"),
             clase_id: classUUID,
-            nombre_clase: clase.nombre_clase,
-            profesor: getTeacherForClassDate(clase, dateISO),
-            sede: normalizeSede(clase.sede || "castilla"),
-            sala: clase.sala || "Sala 1",
+            nombre_clase: activeClase.nombre_clase,
+            profesor: getTeacherForClassDate(activeClase, dateISO),
+            sede: normalizeSede(activeClase.sede || "castilla"),
+            sala: activeClase.sala || "Sala 1",
             fecha_iso: dateISO,
             fecha_formateada: `${dayCap} ${currentCalendarDay.dayNumber} de ${currentCalendarDay.monthName}`,
             dia_semana: currentCalendarDay.dayName,
-            hora_inicio: clase.hora_inicio || "19:00",
-            hora_fin: clase.hora_fin || "20:00",
+            hora_inicio: activeClase.hora_inicio || "19:00",
+            hora_fin: activeClase.hora_fin || "20:00",
             creado_en: row.asignado_en || new Date().toISOString(),
             estado: isAttended ? "Asistida" : "Confirmada",
-            asistido: isAttended
+            asistido: isAttended,
+            es_cortesia: isCortesia
           };
         });
 
@@ -185,20 +291,19 @@ export default function OpenClassAsistentesModal({
       console.warn("Direct query failed, fallback to local:", e);
     }
 
-    const list = getReservasPorClaseYSesion(clase.id, currentCalendarDay.dateISO);
+    const list = getReservasPorClaseYSesion(activeClase.id, currentCalendarDay.dateISO);
     setReservas(list);
     setIsLoading(false);
   };
 
   useEffect(() => {
-    if (isOpen && clase && currentCalendarDay) {
+    if (isOpen && activeClase && currentCalendarDay) {
       loadReservas();
       setStatusMessage(null);
       setSearchTerm("");
-      setIsAddingStudent(false);
-      setSelectedStudentToAdd(null);
     }
-  }, [isOpen, clase?.id, currentCalendarDay?.dateISO]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen, activeClase?.id, currentCalendarDay?.dateISO]);
 
   // Listen to cross-component reservation changes
   useEffect(() => {
@@ -206,7 +311,7 @@ export default function OpenClassAsistentesModal({
     const handleUpdated = () => {
       if (timer) clearTimeout(timer);
       timer = setTimeout(() => {
-        if (!clase || !currentCalendarDay) return;
+        if (!activeClase || !currentCalendarDay) return;
         loadReservas();
       }, 500);
     };
@@ -217,31 +322,21 @@ export default function OpenClassAsistentesModal({
       window.removeEventListener("df_reservas_updated", handleUpdated);
       window.removeEventListener("storage", handleUpdated);
     };
-  }, [clase?.id, currentCalendarDay?.dateISO]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeClase?.id, currentCalendarDay?.dateISO]);
 
-  // Handle manual student search for adding to session
-  useEffect(() => {
-    const searchStudents = async () => {
-      if (addSearch.trim().length < 2) {
-        setAddSearchResults([]);
-        return;
-      }
-      try {
-        const { data } = await supabase
-          .from("alumnos")
-          .select("*")
-          .neq("sede", "pilates")
-          .or(`nombre_completo.ilike.%${addSearch}%,dni.ilike.%${addSearch}%,email.ilike.%${addSearch}%`)
-          .limit(5);
-        setAddSearchResults(data || []);
-      } catch (e) {
-        setAddSearchResults([]);
-      }
-    };
+  const bookedStudentIdsSet = useMemo(
+    () => new Set(reservas.map((r) => r.alumno_id)),
+    [reservas]
+  );
 
-    const timeout = setTimeout(searchStudents, 250);
-    return () => clearTimeout(timeout);
-  }, [addSearch]);
+  // Instant accent-tolerant search across ALL students (including students who have NEVER had a bono)
+  const addSearchResults = useMemo(() => {
+    const q = addSearch.trim();
+    if (q.length < 2) return [];
+    const matched = allDirectoryStudents.filter((s) => studentMatchesSearchQuery(s, q));
+    return matched.slice(0, 12);
+  }, [addSearch, allDirectoryStudents]);
 
   const filteredReservas = useMemo(() => {
     if (!searchTerm.trim()) return reservas;
@@ -262,15 +357,14 @@ export default function OpenClassAsistentesModal({
     );
   }, [reservas, searchTerm]);
 
-  if (!isOpen || !clase || !currentCalendarDay) return null;
+  if (!isOpen || !activeClase || !currentCalendarDay) return null;
 
-  const totalCapacidad = clase.aforo_maximo || 20;
+  const totalCapacidad = activeClase.aforo_maximo || 20;
   const totalReservados = reservas.length;
   const plazasLibres = Math.max(0, totalCapacidad - totalReservados);
   const porcentajeOcupacion = Math.min(100, Math.round((totalReservados / totalCapacidad) * 100));
   const formattedDate = formatFullCalendarDate(currentCalendarDay);
 
-  // Play sound
   const playSound = (success: boolean) => {
     try {
       const ctx = new (window.AudioContext || (window as any).webkitAudioContext)();
@@ -293,7 +387,7 @@ export default function OpenClassAsistentesModal({
       gain.connect(ctx.destination);
       osc.start();
       osc.stop(ctx.currentTime + 0.35);
-    } catch (e) {}
+    } catch {}
   };
 
   // Confirm attendance directly from list
@@ -302,9 +396,8 @@ export default function OpenClassAsistentesModal({
     try {
       const activeDay = currentCalendarDay;
       const formattedD = formatFullCalendarDate(activeDay);
-      // 1. Insert into Supabase asistencias if valid ID
       if (reserva.alumno_id) {
-        const hora = (clase?.hora_inicio || reserva.hora_inicio || "19:00").trim();
+        const hora = (activeClase?.hora_inicio || reserva.hora_inicio || "19:00").trim();
         const sessionDate = (activeDay?.dateISO || reserva.fecha_iso).trim();
         const classUUID = normalizeClaseId(reserva.clase_id);
 
@@ -327,7 +420,6 @@ export default function OpenClassAsistentesModal({
           }]);
       }
 
-      // 2. Mark attendance in service
       confirmarAsistenciaReservaOpenClass(reserva.id);
 
       playSound(true);
@@ -357,7 +449,6 @@ export default function OpenClassAsistentesModal({
     }
   };
 
-  // Prompt cancellation
   const promptCancelReserva = (reserva: OpenClassReserva) => {
     setConfirmCancelModal({
       isOpen: true,
@@ -365,7 +456,7 @@ export default function OpenClassAsistentesModal({
     });
   };
 
-  // Execute cancellation with balance refund
+  // Execute cancellation (refunds +1 ONLY if paid bono, NEVER inflates balance on 0€ courtesy slots)
   const handleExecuteCancelarReserva = async () => {
     const reserva = confirmCancelModal.reserva;
     if (!reserva) return;
@@ -374,8 +465,9 @@ export default function OpenClassAsistentesModal({
     setConfirmCancelModal({ isOpen: false, reserva: null });
 
     try {
-      // 1. Delete specific session enrollment in alumnos_clases FIRST and check count > 0
       let deletedInDb = false;
+      let wasCortesiaSlot = Boolean(reserva.es_cortesia);
+
       if (reserva.alumno_id && reserva.clase_id && reserva.fecha_iso) {
         const delResult = await deleteAlumnosClasesBySessionDate(
           reserva.alumno_id,
@@ -383,21 +475,20 @@ export default function OpenClassAsistentesModal({
           reserva.fecha_iso
         );
         deletedInDb = Boolean(delResult.success && delResult.count > 0);
+        if (delResult.wasCortesia) wasCortesiaSlot = true;
       }
 
-      // 2. Cancel in local cache (allowing admin bypass for reception staff)
       const didCancelLocal = cancelarReservaOpenClass(reserva.id, { allowUnder24h: true });
       if (!deletedInDb && !didCancelLocal) {
         setStatusMessage({
           type: "error",
-          text: `La reserva de ${reserva.alumno_nombre} ya figuraba como cancelada. No se ha modificado el saldo.`
+          text: `La reserva de ${reserva.alumno_nombre} ya figuraba como cancelada.`
         });
         loadReservas();
         return;
       }
 
-      // 3. Reintegrate class to student's balance in Supabase ONLY if deletedInDb confirmed row removal
-      if (reserva.alumno_id && deletedInDb) {
+      if (reserva.alumno_id && deletedInDb && !wasCortesiaSlot) {
         const { data: studentDB } = await supabase
           .from("alumnos")
           .select("*")
@@ -408,9 +499,8 @@ export default function OpenClassAsistentesModal({
           const planLower = (studentDB.plan_activo || "").toLowerCase();
           const isUnlimited = planLower.includes("ilimitad");
           
-          if (!isUnlimited) {
-            const currentSaldo = typeof studentDB.clases_restantes === "number" ? studentDB.clases_restantes : 0;
-            const updatedSaldo = currentSaldo + 1;
+          if (!isUnlimited && typeof studentDB.clases_restantes === "number") {
+            const updatedSaldo = studentDB.clases_restantes + 1;
             await supabase
               .from("alumnos")
               .update({ clases_restantes: updatedSaldo })
@@ -421,11 +511,12 @@ export default function OpenClassAsistentesModal({
 
       publishSyncEvent("df_reservas_updated");
 
-      // 4. Log activity
       logActivity({
         origen: "recepcion",
         tipo_evento: "cancelacion_reserva",
-        descripcion: `Cancelación presencial en Recepción: "${reserva.nombre_clase}" (${formattedDate}). Se ha reintegrado 1 clase al saldo del alumno.`,
+        descripcion: wasCortesiaSlot
+          ? `Cancelación de reserva gratuita/recuperación en Recepción: "${reserva.nombre_clase}" (${formattedDate}). Plaza liberada.`
+          : `Cancelación presencial en Recepción: "${reserva.nombre_clase}" (${formattedDate}). Se ha reintegrado 1 clase al saldo del alumno.`,
         usuario_afectado: reserva.alumno_nombre,
         sede: "Studio 2 Paseo Castilla"
       });
@@ -433,7 +524,9 @@ export default function OpenClassAsistentesModal({
       playSound(true);
       setStatusMessage({
         type: "success",
-        text: `✓ Reserva cancelada para ${reserva.alumno_nombre}. Se ha devuelto 1 clase a su saldo de bono.`
+        text: wasCortesiaSlot
+          ? `✓ Reserva gratuita cancelada para ${reserva.alumno_nombre}. Plaza liberada en el aforo.`
+          : `✓ Reserva cancelada para ${reserva.alumno_nombre}. Se ha devuelto 1 clase a su saldo de bono.`
       });
 
       loadReservas();
@@ -449,17 +542,16 @@ export default function OpenClassAsistentesModal({
     }
   };
 
-  // Execute manual session suspension (cancels reservations, refunds bonos +1, logs audit)
   const handleExecuteSuspenderSesion = async () => {
-    if (!clase || !currentCalendarDay) return;
+    if (!activeClase || !currentCalendarDay) return;
     setIsSuspending(true);
     try {
-      const res = await suspenderSesionManualmente(clase.id, currentCalendarDay.dateISO, suspendReason);
+      const res = await suspenderSesionManualmente(activeClase.id, currentCalendarDay.dateISO, suspendReason);
       if (res.success) {
         playSound(true);
         setStatusMessage({
           type: "success",
-          text: `⚠️ Sesión suspendida correctamente por Administración. Se cancelaron ${res.count} reserva(s) y se reembolsaron las clases a sus bonos.`
+          text: `⚠️ Sesión suspendida correctamente por Administración. Se cancelaron ${res.count} reserva(s).`
         });
         setConfirmSuspendModal({ isOpen: false, mode: "suspend" });
         loadReservas();
@@ -478,12 +570,11 @@ export default function OpenClassAsistentesModal({
     }
   };
 
-  // Execute session reactivation
   const handleExecuteReactivarSesion = async () => {
-    if (!clase || !currentCalendarDay) return;
+    if (!activeClase || !currentCalendarDay) return;
     setIsSuspending(true);
     try {
-      const res = await reactivarSesionSuspendida(clase.id, currentCalendarDay.dateISO);
+      const res = await reactivarSesionSuspendida(activeClase.id, currentCalendarDay.dateISO);
       if (res.success) {
         playSound(true);
         setStatusMessage({
@@ -505,7 +596,126 @@ export default function OpenClassAsistentesModal({
     }
   };
 
-  // Presential enrollment from reception
+  const toggleCortesiaStudentSelection = (student: any) => {
+    if (bookedStudentIdsSet.has(student.id)) return;
+    setSelectedCortesiaStudents((prev) => {
+      const exists = prev.some((x) => x.id === student.id);
+      if (exists) return prev.filter((x) => x.id !== student.id);
+      return [...prev, student];
+    });
+  };
+
+  // Batch or Single Free / Recovery (0 €) Enrollment — works for ANY student even without prior bono, ZERO fake payments
+  const handleAddCortesiaStudentsToSession = async () => {
+    if (selectedCortesiaStudents.length === 0) return;
+    setIsSubmittingAdd(true);
+
+    try {
+      const classUUID = normalizeClaseId(activeClase.id);
+      const sessionDate = (currentCalendarDay?.dateISO || getTodayISO()).trim();
+      const sessionHour = (activeClase.hora_inicio || "19:00").trim();
+      const cortesiaSessionISO = buildOpenClassSessionTimestamp(sessionDate, sessionHour, true);
+
+      // Fresh DB check of existing bookings on this session
+      const { data: existingRows } = await supabase
+        .from("alumnos_clases")
+        .select("id, alumno_id")
+        .eq("clase_id", classUUID)
+        .gte("asignado_en", `${sessionDate}T00:00:00`)
+        .lte("asignado_en", `${sessionDate}T23:59:59.999Z`);
+
+      const existingIds = new Set((existingRows || []).map((r: any) => r.alumno_id));
+      const toEnroll = selectedCortesiaStudents.filter((s) => !existingIds.has(s.id));
+
+      if (toEnroll.length === 0) {
+        playSound(false);
+        setStatusMessage({
+          type: "error",
+          text: "Los alumnos seleccionados ya figuraban inscritos en esta sesión."
+        });
+        setIsSubmittingAdd(false);
+        return;
+      }
+
+      const currentCount = (existingRows || []).length;
+      if (currentCount + toEnroll.length > totalCapacidad) {
+        playSound(false);
+        setStatusMessage({
+          type: "error",
+          text: `Aforo insuficiente: quedan ${Math.max(0, totalCapacidad - currentCount)} plaza(s) libre(s) y has seleccionado ${toEnroll.length} alumno(s).`
+        });
+        setIsSubmittingAdd(false);
+        return;
+      }
+
+      const insertPayload = toEnroll.map((s) => ({
+        alumno_id: s.id,
+        clase_id: classUUID,
+        asignado_en: cortesiaSessionISO
+      }));
+
+      const { error: insertErr } = await supabase
+        .from("alumnos_clases")
+        .insert(insertPayload);
+
+      if (insertErr) {
+        throw new Error(insertErr.message || "Error al guardar la inscripción gratuita en Supabase.");
+      }
+
+      for (const s of toEnroll) {
+        crearReservaOpenClass({
+          alumno_id: s.id,
+          alumno_nombre: s.nombre_completo,
+          alumno_email: s.email,
+          alumno_telefono: s.telefono,
+          alumno_dni: s.dni,
+          alumno_plan: cortesiaMotivo,
+          clase: activeClase,
+          calendarDay: currentCalendarDay,
+          es_cortesia: true,
+          motivo_cortesia: cortesiaMotivo,
+          allowAdminBypass: true
+        });
+      }
+
+      await syncReservasFromSupabase();
+      publishSyncEvent("df_reservas_updated");
+
+      const enrolledNames = toEnroll.map((s) => s.nombre_completo).join(", ");
+      logActivity({
+        origen: "recepcion",
+        tipo_evento: "reserva_presencial",
+        descripcion: `Inscripción gratuita (${cortesiaMotivo}) en "${activeClase.nombre_clase}" (${formattedDate}): ${enrolledNames}`,
+        usuario_afectado: toEnroll.length === 1 ? toEnroll[0].nombre_completo : `${toEnroll.length} alumnos (${toEnroll[0].nombre_completo}...)`,
+        sede: "Studio 2 Paseo Castilla"
+      });
+
+      playSound(true);
+      setStatusMessage({
+        type: "success",
+        text:
+          toEnroll.length === 1
+            ? `✓ ${toEnroll[0].nombre_completo} inscrito/a gratis (0,00 € · ${cortesiaMotivo}) en ${formattedDate}.`
+            : `✓ ${toEnroll.length} alumnos inscritos gratis (0,00 € · ${cortesiaMotivo}) en ${formattedDate}. Aforo actualizado.`
+      });
+
+      setSelectedCortesiaStudents([]);
+      setAddSearch("");
+      setIsAddingStudent(false);
+      await loadReservas();
+      if (onReservationChanged) onReservationChanged();
+    } catch (err: any) {
+      playSound(false);
+      setStatusMessage({
+        type: "error",
+        text: `No se pudo completar la inscripción gratuita: ${err.message || "Error desconocido"}`
+      });
+    } finally {
+      setIsSubmittingAdd(false);
+    }
+  };
+
+  // Standard Bono enrollment from reception (-1 class from student's bono)
   const handleAddStudentToSession = async () => {
     if (!selectedStudentToAdd) return;
     setIsSubmittingAdd(true);
@@ -515,8 +725,7 @@ export default function OpenClassAsistentesModal({
       const isUnlimited = planLower.includes("ilimitad");
       const currentBalance = typeof selectedStudentToAdd.clases_restantes === "number" ? selectedStudentToAdd.clases_restantes : 0;
 
-      // Check if student is already booked
-      if (isAlumnoReservadoEnSesion(selectedStudentToAdd.id, clase.id, currentCalendarDay.dateISO)) {
+      if (isAlumnoReservadoEnSesion(selectedStudentToAdd.id, activeClase.id, currentCalendarDay.dateISO)) {
         playSound(false);
         setStatusMessage({
           type: "error",
@@ -526,7 +735,6 @@ export default function OpenClassAsistentesModal({
         return;
       }
 
-      // Check session capacity
       if (reservas.length >= totalCapacidad) {
         playSound(false);
         setStatusMessage({
@@ -541,17 +749,16 @@ export default function OpenClassAsistentesModal({
         playSound(false);
         setStatusMessage({
           type: "error",
-          text: `El alumno ${selectedStudentToAdd.nombre_completo} no tiene saldo suficiente de clases (${currentBalance}). Requiere compra de bono previa.`
+          text: `${selectedStudentToAdd.nombre_completo} no tiene saldo de bono (${currentBalance} clases). Si es recuperación o cortesía sin coste, selecciona arriba "Gratis / Recuperación (0 €)".`
         });
         setIsSubmittingAdd(false);
         return;
       }
 
-      // 1. Insert into alumnos_clases in Supabase FIRST
-      const classUUID = normalizeClaseId(clase.id);
-      const sessionDate = (currentCalendarDay?.dateISO || "2026-09-14").trim();
-      const sessionHour = (clase.hora_inicio || "19:00").trim();
-      const sessionISO = `${sessionDate}T${sessionHour}:00.000Z`;
+      const classUUID = normalizeClaseId(activeClase.id);
+      const sessionDate = (currentCalendarDay?.dateISO || getTodayISO()).trim();
+      const sessionHour = (activeClase.hora_inicio || "19:00").trim();
+      const sessionISO = buildOpenClassSessionTimestamp(sessionDate, sessionHour, false);
 
       const { data: existingLink } = await supabase
         .from("alumnos_clases")
@@ -559,7 +766,7 @@ export default function OpenClassAsistentesModal({
         .eq("alumno_id", selectedStudentToAdd.id)
         .eq("clase_id", classUUID)
         .gte("asignado_en", `${sessionDate}T00:00:00`)
-        .lte("asignado_en", `${sessionDate}T23:59:59`)
+        .lte("asignado_en", `${sessionDate}T23:59:59.999Z`)
         .maybeSingle();
 
       if (existingLink) {
@@ -582,7 +789,6 @@ export default function OpenClassAsistentesModal({
         throw new Error(insertLinkErr.message || "Error al insertar la inscripción en Supabase.");
       }
 
-      // 2. Deduct class if not unlimited ONLY AFTER alumnos_clases insert succeeded
       if (!isUnlimited) {
         const { data: freshDbS } = await supabase
           .from("alumnos")
@@ -600,7 +806,6 @@ export default function OpenClassAsistentesModal({
           .eq("id", selectedStudentToAdd.id);
       }
 
-      // 3. Create local reservation cache
       crearReservaOpenClass({
         alumno_id: selectedStudentToAdd.id,
         alumno_nombre: selectedStudentToAdd.nombre_completo,
@@ -608,9 +813,13 @@ export default function OpenClassAsistentesModal({
         alumno_telefono: selectedStudentToAdd.telefono,
         alumno_dni: selectedStudentToAdd.dni,
         alumno_plan: selectedStudentToAdd.plan_activo,
-        clase,
-        calendarDay: currentCalendarDay
+        clase: activeClase,
+        calendarDay: currentCalendarDay,
+        allowAdminBypass: true
       });
+
+      await syncReservasFromSupabase();
+      publishSyncEvent("df_reservas_updated");
 
       playSound(true);
       setStatusMessage({
@@ -621,7 +830,7 @@ export default function OpenClassAsistentesModal({
       logActivity({
         origen: "recepcion",
         tipo_evento: "reserva_presencial",
-        descripcion: `Inscripción presencial en Recepción: "${clase.nombre_clase}" (${formattedDate})`,
+        descripcion: `Inscripción presencial con bono en Recepción: "${activeClase.nombre_clase}" (${formattedDate})`,
         usuario_afectado: selectedStudentToAdd.nombre_completo,
         sede: "Studio 2 Paseo Castilla"
       });
@@ -629,7 +838,7 @@ export default function OpenClassAsistentesModal({
       setIsAddingStudent(false);
       setSelectedStudentToAdd(null);
       setAddSearch("");
-      loadReservas();
+      await loadReservas();
       if (onReservationChanged) onReservationChanged();
     } catch (err: any) {
       playSound(false);
@@ -652,29 +861,53 @@ export default function OpenClassAsistentesModal({
         {/* Modal Header */}
         <div className="p-5 border-b border-[var(--color-border)] bg-gradient-to-r from-[var(--color-bg)] via-[var(--color-bg-card)] to-[var(--color-bg)]">
           <div className="flex items-start justify-between gap-4">
-            <div className="min-w-0">
-              <div className="flex items-center gap-2 flex-wrap mb-1">
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-2 flex-wrap mb-1.5">
                 <span className="px-2.5 py-0.5 rounded-full text-[10px] font-mono font-bold uppercase tracking-wider bg-[var(--color-secondary)]/15 text-[var(--color-secondary)] border border-[var(--color-secondary)]/30">
                   Open Class • Studio 2 Paseo Castilla
                 </span>
                 <span className="px-2.5 py-0.5 rounded-full text-[10px] font-mono font-bold bg-[var(--color-primary)]/15 text-[var(--color-primary)] border border-[var(--color-primary)]/30">
-                  {clase.hora_inicio} - {clase.hora_fin}
+                  {activeClase.hora_inicio} - {activeClase.hora_fin}
                 </span>
               </div>
 
-              <h2 className="text-xl sm:text-2xl font-black font-[family-name:var(--font-heading)] text-[var(--color-text-title)] truncate">
-                {clase.nombre_clase}
-              </h2>
+              {(allowClassSwitch || !clase) && catalogClasses.length > 1 ? (
+                <div className="mb-1.5">
+                  <select
+                    aria-label="Seleccionar clase Open Class"
+                    value={activeClase.id}
+                    onChange={(e) => {
+                      const next = catalogClasses.find((c) => c.id === e.target.value);
+                      if (next) {
+                        setSelectedClaseOverride(next);
+                        const nextISO = getNextUpcomingSessionDate(next);
+                        setActiveCalendarDay(createCalendarDayFromISO(nextISO));
+                      }
+                    }}
+                    className="w-full sm:w-auto max-w-full bg-[var(--color-bg)] border border-[var(--color-border)] rounded-xl px-3 py-1.5 text-sm sm:text-base font-extrabold text-[var(--color-text-title)] outline-none focus:border-cyan-400 cursor-pointer"
+                  >
+                    {catalogClasses.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.nombre_clase} • {c.dia_semana} ({c.hora_inicio} - {c.hora_fin})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              ) : (
+                <h2 className="text-xl sm:text-2xl font-black font-[family-name:var(--font-heading)] text-[var(--color-text-title)]">
+                  {activeClase.nombre_clase}
+                </h2>
+              )}
 
               <div className="flex items-center gap-3 text-xs text-[var(--color-text-secondary)] mt-1 flex-wrap">
-                <span>Docente: <strong className="text-white">{getTeacherForClassDate(clase, currentCalendarDay?.dateISO)}</strong></span>
+                <span>Docente: <strong className="text-[var(--color-text-title)]">{getTeacherForClassDate(activeClase, currentCalendarDay?.dateISO)}</strong></span>
                 <span>•</span>
                 <span className="flex items-center gap-1 font-semibold text-cyan-400">
                   <Calendar size={13} />
                   {formattedDate}
                 </span>
                 <span>•</span>
-                <span>{clase.sala || "Sala 1"}</span>
+                <span>{activeClase.sala || "Sala 1"}</span>
               </div>
             </div>
 
@@ -688,29 +921,43 @@ export default function OpenClassAsistentesModal({
             </button>
           </div>
 
-          {/* Selector de Sesiones / Días de Calendario */}
-          {availableSessions.length > 0 && (
-            <div className="mt-3 pt-3 border-t border-[var(--color-border)]/60">
-              <div className="flex items-center justify-between gap-2 mb-2">
-                <span className="text-[11px] font-bold text-slate-300 flex items-center gap-1.5">
-                  <Calendar size={13} className="text-cyan-400" />
-                  Día de Sesión ({clase.dia_semana}):
-                </span>
-                <span className="text-[10.5px] text-cyan-400 font-mono font-bold">
-                  {currentCalendarDay ? formatFullCalendarDate(currentCalendarDay) : ""}
-                </span>
+          {/* Selector de Sesiones / Días de Calendario + Selector directo de Fecha */}
+          <div className="mt-3 pt-3 border-t border-[var(--color-border)]/60">
+            <div className="flex items-center justify-between gap-2 mb-2 flex-wrap">
+              <span className="text-[11px] font-bold text-[var(--color-text-body)] flex items-center gap-1.5">
+                <Calendar size={13} className="text-cyan-400" />
+                Fecha de Sesión ({activeClase.dia_semana}):
+              </span>
+              <div className="flex items-center gap-2">
+                <label className="text-[10.5px] text-slate-400 font-semibold" htmlFor="oc-session-date-picker">
+                  Ir a fecha:
+                </label>
+                <input
+                  id="oc-session-date-picker"
+                  type="date"
+                  value={currentCalendarDay.dateISO}
+                  onChange={(e) => {
+                    if (e.target.value) {
+                      setActiveCalendarDay(createCalendarDayFromISO(e.target.value));
+                    }
+                  }}
+                  className="bg-[var(--color-bg)] border border-[var(--color-border)] rounded-lg px-2.5 py-1 text-[11px] text-cyan-400 font-mono font-bold outline-none focus:border-cyan-400 cursor-pointer"
+                />
               </div>
+            </div>
+
+            {availableSessions.length > 0 && (
               <div className="flex items-center gap-1.5 overflow-x-auto pb-1.5 scrollbar-thin">
                 {availableSessions.map((session) => {
-                  const count = getSesionReservasCount(clase.id, session.dateISO);
+                  const count = getSesionReservasCount(activeClase.id, session.dateISO);
                   const isSelected = currentCalendarDay?.dateISO === session.dateISO;
-                  const isSusp = isSesionSuspendida(clase.id, session.dateISO);
+                  const isSusp = isSesionSuspendida(activeClase.id, session.dateISO);
                   return (
                     <button
                       key={session.dateISO}
                       type="button"
                       onClick={() => setActiveCalendarDay(session)}
-                      className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 shrink-0 cursor-pointer ${
+                      className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 shrink-0 cursor-pointer whitespace-nowrap ${
                         isSelected
                           ? isSusp
                             ? "bg-rose-500 text-white font-black shadow-lg shadow-rose-500/25 ring-2 ring-rose-400"
@@ -741,18 +988,18 @@ export default function OpenClassAsistentesModal({
                   );
                 })}
               </div>
-            </div>
-          )}
+            )}
+          </div>
 
           {/* KPI Bar: Plazas Ocupadas / Aforo */}
           <div className="mt-3 pt-3 border-t border-[var(--color-border)]/60 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div className="flex items-center gap-3">
-              <div className="flex items-baseline gap-1.5">
+            <div className="flex items-center gap-3 flex-wrap">
+              <div className="flex items-baseline gap-1.5 tabular-nums whitespace-nowrap">
                 <span className="text-2xl font-black font-mono text-cyan-400">{totalReservados}</span>
                 <span className="text-sm font-bold text-slate-400 font-mono">/ {totalCapacidad}</span>
                 <span className="text-xs text-slate-400 ml-1">plazas ocupadas</span>
               </div>
-              <span className={`px-2 py-0.5 rounded-md text-[11px] font-bold ${
+              <span className={`px-2 py-0.5 rounded-md text-[11px] font-bold whitespace-nowrap ${
                 plazasLibres === 0 
                   ? "bg-red-500/20 text-red-300 border border-red-500/30" 
                   : "bg-emerald-500/20 text-emerald-300 border border-emerald-500/30"
@@ -761,7 +1008,7 @@ export default function OpenClassAsistentesModal({
               </span>
             </div>
 
-            {/* Ocupancy Progress Bar */}
+            {/* Occupancy Progress Bar */}
             <div className="w-full sm:w-48 bg-slate-800 rounded-full h-2.5 overflow-hidden border border-slate-700/60">
               <div 
                 className={`h-full transition-all duration-500 rounded-full ${
@@ -777,308 +1024,493 @@ export default function OpenClassAsistentesModal({
           </div>
         </div>
 
-        {/* Status Notification Message */}
-        {statusMessage && (
-          <div className={`mx-5 mt-4 p-3 rounded-xl text-xs font-semibold flex items-center justify-between gap-2 border animate-in fade-in ${
-            statusMessage.type === "success"
-              ? "bg-emerald-950/40 border-emerald-500/50 text-emerald-300"
-              : "bg-red-950/40 border-red-500/50 text-red-300"
-          }`}>
-            <span>{statusMessage.text}</span>
-            <button 
-              type="button" 
-              onClick={() => setStatusMessage(null)}
-              className="text-slate-400 hover:text-white"
-            >
-              <X size={14} />
-            </button>
-          </div>
-        )}
-
-        {/* Action / Search Bar */}
-        <div className="p-5 pb-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          {/* Quick Search filter */}
-          <div className="relative flex-1">
-            <Search className="absolute left-3 top-2.5 text-slate-400" size={16} />
-            <input
-              type="text"
-              value={searchTerm}
-              onChange={(e) => setSearchTerm(e.target.value)}
-              placeholder="Buscar por nombre, DNI, teléfono o plan..."
-              className="w-full bg-[var(--color-bg)] border border-[var(--color-border)] rounded-xl pl-9 pr-4 py-2 text-xs text-white placeholder-slate-400 outline-none focus:border-[var(--color-primary)] transition-all"
-            />
-          </div>
-
-          {/* Actions: Suspender / Reactivar & Alta Presencial */}
-          <div className="flex items-center gap-2">
-            {isCurrentSessionSuspended ? (
-              <button
-                type="button"
-                onClick={() => setConfirmSuspendModal({ isOpen: true, mode: "reactivate" })}
-                className="px-3.5 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer shrink-0 bg-emerald-600 hover:bg-emerald-500 text-white shadow-md shadow-emerald-600/20"
-                title="Reactivar esta sesión para que vuelva a admitir reservas"
+        {/* Scrollable Body (Notifications + Toolbar + Enrollment Drawer + Attendees List) */}
+        <div className="flex-1 overflow-y-auto">
+          {/* Status Notification Message */}
+          {statusMessage && (
+            <div className={`mx-5 mt-4 p-3 rounded-xl text-xs font-semibold flex items-center justify-between gap-2 border animate-in fade-in ${
+              statusMessage.type === "success"
+                ? "bg-emerald-950/40 border-emerald-500/50 text-emerald-300"
+                : "bg-red-950/40 border-red-500/50 text-red-300"
+            }`}>
+              <span>{statusMessage.text}</span>
+              <button 
+                type="button" 
+                onClick={() => setStatusMessage(null)}
+                className="text-slate-400 hover:text-white shrink-0"
               >
-                <CheckCircle2 size={15} />
-                <span>Reactivar Sesión</span>
+                <X size={14} />
               </button>
-            ) : (
-              <button
-                type="button"
-                onClick={() => setConfirmSuspendModal({ isOpen: true, mode: "suspend" })}
-                className="px-3.5 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer shrink-0 bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 hover:text-white border border-rose-500/35 shadow-sm"
-                title="Suspender manualmente esta sesión y reembolsar bonos a los alumnos inscritos"
-              >
-                <AlertTriangle size={15} className="text-rose-400" />
-                <span>Suspender Sesión</span>
-              </button>
-            )}
-
-            {/* Button to toggle add student */}
-            <button
-              type="button"
-              disabled={isCurrentSessionSuspended}
-              onClick={() => setIsAddingStudent(!isAddingStudent)}
-              className={`px-3.5 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer shrink-0 ${
-                isCurrentSessionSuspended
-                  ? "bg-slate-800 text-slate-500 border border-slate-700 cursor-not-allowed opacity-50"
-                  : isAddingStudent 
-                  ? "bg-slate-700 text-slate-200 hover:bg-slate-600" 
-                  : "bg-[var(--color-primary)] hover:bg-[var(--color-primary)]/90 text-white shadow-md shadow-[var(--color-primary)]/20"
-              }`}
-            >
-              <UserPlus size={15} />
-              <span>{isAddingStudent ? "Cerrar Alta" : "Inscribir Alumno Presencial"}</span>
-            </button>
-          </div>
-        </div>
-
-        {/* Banner si la sesión está suspendida por Administración */}
-        {isCurrentSessionSuspended && (
-          <div className="mx-5 mb-3 p-3.5 rounded-xl bg-rose-950/40 border border-rose-500/50 text-rose-200 flex items-start justify-between gap-3 animate-in fade-in">
-            <div className="flex items-start gap-2.5">
-              <AlertTriangle className="text-rose-400 shrink-0 mt-0.5" size={18} />
-              <div>
-                <strong className="text-xs sm:text-sm font-bold text-rose-200 block">
-                  ⚠️ Sesión Suspendida por Administración ({formattedDate})
-                </strong>
-                <p className="text-[11px] sm:text-xs text-rose-300/90 mt-0.5">
-                  Esta sesión ha sido suspendida manualmente. Las reservas previas han sido canceladas y reembolsadas automáticamente a los bonos de los alumnos (+1 clase devuelta). La sesión no admite nuevas reservas.
-                </p>
-              </div>
             </div>
-            <button
-              type="button"
-              onClick={() => setConfirmSuspendModal({ isOpen: true, mode: "reactivate" })}
-              className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs shrink-0 cursor-pointer transition-all shadow-md"
-            >
-              Reactivar
-            </button>
-          </div>
-        )}
+          )}
 
-        {/* Section: Add Student Presentially */}
-        {isAddingStudent && (
-          <div className="mx-5 mb-3 p-4 rounded-xl bg-[var(--color-bg)] border border-[var(--color-secondary)]/40 space-y-3 animate-in slide-in-from-top-2 duration-200">
-            <div className="flex items-center justify-between">
-              <h4 className="text-xs font-bold text-white flex items-center gap-1.5">
-                <UserPlus size={14} className="text-[var(--color-secondary)]" />
-                Inscripción Presencial en Esta Sesión ({formattedDate})
-              </h4>
-              <span className="text-[10px] text-slate-400">Descuenta 1 clase de bono</span>
-            </div>
-
-            <div className="relative">
+          {/* Action / Search Bar */}
+          <div className="p-5 pb-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="relative flex-1 min-w-[180px]">
+              <Search className="absolute left-3 top-2.5 text-slate-400" size={16} />
               <input
                 type="text"
-                value={addSearch}
-                onChange={(e) => setAddSearch(e.target.value)}
-                placeholder="Escribe el nombre o DNI del alumno para inscribir..."
-                className="w-full bg-[var(--color-bg-card)] border border-[var(--color-border)] rounded-lg px-3 py-2 text-xs text-white placeholder-slate-400 outline-none focus:border-[var(--color-secondary)]"
+                value={searchTerm}
+                onChange={(e) => setSearchTerm(e.target.value)}
+                placeholder="Filtrar inscritos en esta fecha..."
+                className="w-full bg-[var(--color-bg)] border border-[var(--color-border)] rounded-xl pl-9 pr-4 py-2 text-xs text-[var(--color-text-title)] placeholder-slate-400 outline-none focus:border-[var(--color-primary)] transition-all"
               />
             </div>
 
-            {addSearchResults.length > 0 && (
-              <div className="border border-[var(--color-border)] rounded-lg divide-y divide-[var(--color-border)] max-h-36 overflow-y-auto bg-[var(--color-bg-card)]">
-                {addSearchResults.map((s) => (
-                  <div
-                    key={s.id}
-                    onClick={() => setSelectedStudentToAdd(s)}
-                    className={`p-2.5 text-xs flex items-center justify-between cursor-pointer transition-colors ${
-                      selectedStudentToAdd?.id === s.id 
-                        ? "bg-[var(--color-primary)]/20 text-white border-l-4 border-[var(--color-primary)]" 
-                        : "hover:bg-slate-800/60 text-slate-200"
-                    }`}
-                  >
-                    <div>
-                      <strong className="text-white">{s.nombre_completo}</strong>
-                      <span className="text-slate-400 text-[11px] ml-2">DNI: {s.dni || "S/N"}</span>
-                    </div>
-                    <span className="text-[11px] font-mono text-cyan-400">
-                      Saldo: {s.clases_restantes ?? 0} clases
-                    </span>
-                  </div>
-                ))}
-              </div>
-            )}
-
-            {selectedStudentToAdd && (
-              <div className="pt-2 flex items-center justify-between border-t border-[var(--color-border)]">
-                <span className="text-xs text-emerald-300 font-semibold">
-                  Seleccionado: {selectedStudentToAdd.nombre_completo} ({selectedStudentToAdd.plan_activo || "Bono"} • {selectedStudentToAdd.clases_restantes ?? 0} clases)
-                </span>
+            <div className="flex items-center gap-2 flex-wrap">
+              {isCurrentSessionSuspended ? (
                 <button
                   type="button"
-                  disabled={isSubmittingAdd}
-                  onClick={handleAddStudentToSession}
-                  className="px-4 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs shadow transition-all cursor-pointer disabled:opacity-50"
+                  onClick={() => setConfirmSuspendModal({ isOpen: true, mode: "reactivate" })}
+                  className="px-3 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer shrink-0 bg-emerald-600 hover:bg-emerald-500 text-white shadow-md shadow-emerald-600/20 whitespace-nowrap"
                 >
-                  {isSubmittingAdd ? "Inscribiendo..." : "Confirmar Inscripción"}
+                  <CheckCircle2 size={15} />
+                  <span>Reactivar Sesión</span>
                 </button>
-              </div>
-            )}
-          </div>
-        )}
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setConfirmSuspendModal({ isOpen: true, mode: "suspend" })}
+                  className="px-3 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer shrink-0 bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 hover:text-white border border-rose-500/35 shadow-sm whitespace-nowrap"
+                >
+                  <AlertTriangle size={14} className="text-rose-400" />
+                  <span>Suspender</span>
+                </button>
+              )}
 
-        {/* Attendees List (Scrollable) */}
-        <div className="flex-1 overflow-y-auto p-5 pt-1 space-y-2.5">
-          {reservas.length === 0 ? (
-            /* Friendly Empty State for 0 reservations (Required by AC) */
-            <div className="py-12 px-4 flex flex-col items-center justify-center text-center space-y-3 bg-[var(--color-bg)]/40 rounded-xl border border-dashed border-[var(--color-border)]">
-              <div className="w-14 h-14 rounded-2xl bg-cyan-500/10 text-cyan-400 flex items-center justify-center border border-cyan-500/20">
-                <Users size={26} />
-              </div>
-              <div>
-                <h4 className="text-base font-bold text-white">0 reservas para este día</h4>
-                <p className="text-xs text-[var(--color-text-secondary)] mt-1 max-w-sm">
-                  Todavía no hay alumnos apuntados para la sesión del <strong className="text-white">{formattedDate}</strong>. Todas las plazas ({totalCapacidad}) están disponibles.
-                </p>
+              <button
+                type="button"
+                disabled={isCurrentSessionSuspended}
+                onClick={() => {
+                  if (isAddingStudent && addMode === "cortesia") {
+                    setIsAddingStudent(false);
+                  } else {
+                    setAddMode("cortesia");
+                    setIsAddingStudent(true);
+                  }
+                }}
+                className={`px-3.5 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer shrink-0 whitespace-nowrap ${
+                  isCurrentSessionSuspended
+                    ? "bg-slate-800 text-slate-500 border border-slate-700 cursor-not-allowed opacity-50"
+                    : isAddingStudent && addMode === "cortesia"
+                    ? "bg-emerald-600 text-white ring-2 ring-emerald-400"
+                    : "bg-emerald-500 hover:bg-emerald-400 text-slate-950 shadow-md shadow-emerald-500/20"
+                }`}
+              >
+                <Gift size={14} />
+                <span>Inscribir Gratis (0 €)</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={isCurrentSessionSuspended}
+                onClick={() => {
+                  if (isAddingStudent && addMode === "bono") {
+                    setIsAddingStudent(false);
+                  } else {
+                    setAddMode("bono");
+                    setIsAddingStudent(true);
+                  }
+                }}
+                className={`px-3.5 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer shrink-0 whitespace-nowrap ${
+                  isCurrentSessionSuspended
+                    ? "bg-slate-800 text-slate-500 border border-slate-700 cursor-not-allowed opacity-50"
+                    : isAddingStudent && addMode === "bono"
+                    ? "bg-slate-700 text-white ring-2 ring-[var(--color-primary)]"
+                    : "bg-[var(--color-primary)] hover:bg-[var(--color-primary)]/90 text-white shadow-md shadow-[var(--color-primary)]/20"
+                }`}
+              >
+                <UserPlus size={14} />
+                <span>Con Bono</span>
+              </button>
+            </div>
+          </div>
+
+          {/* Banner si la sesión está suspendida por Administración */}
+          {isCurrentSessionSuspended && (
+            <div className="mx-5 mb-3 p-3.5 rounded-xl bg-rose-950/40 border border-rose-500/50 text-rose-200 flex items-start justify-between gap-3 animate-in fade-in">
+              <div className="flex items-start gap-2.5">
+                <AlertTriangle className="text-rose-400 shrink-0 mt-0.5" size={18} />
+                <div>
+                  <strong className="text-xs sm:text-sm font-bold text-rose-200 block">
+                    Sesión Suspendida por Administración ({formattedDate})
+                  </strong>
+                  <p className="text-[11px] sm:text-xs text-rose-300/90 mt-0.5">
+                    Esta sesión está suspendida manualmente y no admite nuevas reservas hasta reactivarla.
+                  </p>
+                </div>
               </div>
               <button
                 type="button"
-                onClick={() => setIsAddingStudent(true)}
-                className="mt-2 px-4 py-2 rounded-xl bg-[var(--color-primary)] text-white text-xs font-bold hover:bg-[var(--color-primary)]/90 transition-all flex items-center gap-1.5 cursor-pointer shadow-md"
+                onClick={() => setConfirmSuspendModal({ isOpen: true, mode: "reactivate" })}
+                className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs shrink-0 cursor-pointer transition-all shadow-md"
               >
-                <UserPlus size={15} />
-                <span>Inscribir Primer Alumno</span>
+                Reactivar
               </button>
             </div>
-          ) : filteredReservas.length === 0 ? (
-            <div className="py-8 text-center text-xs text-slate-400">
-              No se encontraron alumnos con el criterio de búsqueda "{searchTerm}".
-            </div>
-          ) : (
-            filteredReservas.map((reserva, idx) => {
-              const isAssisted = reserva.asistido || reserva.estado === "Asistida";
+          )}
 
-              return (
-                <div
-                  key={reserva.id}
-                  className={`p-3.5 rounded-xl border transition-all flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
-                    isAssisted 
-                      ? "bg-emerald-950/25 border-emerald-500/40 hover:border-emerald-500/60" 
-                      : "bg-[var(--color-bg)] border-[var(--color-border)] hover:border-cyan-500/40"
-                  }`}
-                >
-                  {/* Student Info */}
-                  <div className="flex items-center gap-3 min-w-0">
-                    <div className={`w-9 h-9 rounded-xl flex items-center justify-center font-bold text-xs shrink-0 border ${
-                      isAssisted 
-                        ? "bg-emerald-500/20 text-emerald-300 border-emerald-500/40" 
-                        : "bg-cyan-500/10 text-cyan-300 border-cyan-500/30"
-                    }`}>
-                      {idx + 1}
-                    </div>
+          {/* Enrollment Drawer: Supports "Gratis / Recuperación (0 €)" (any student, multi-select, 0€) & "Con Bono (-1 clase)" */}
+          {isAddingStudent && (
+            <div className="mx-5 mb-4 p-4 rounded-2xl bg-[var(--color-bg)] border border-emerald-500/35 space-y-3.5 animate-in slide-in-from-top-2 duration-200 shadow-lg">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 pb-2.5 border-b border-[var(--color-border)]">
+                <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-[var(--color-bg-card)] border border-[var(--color-border)] w-full sm:w-auto">
+                  <button
+                    type="button"
+                    onClick={() => setAddMode("cortesia")}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center justify-center gap-1.5 whitespace-nowrap ${
+                      addMode === "cortesia"
+                        ? "bg-emerald-500 text-slate-950 shadow-sm"
+                        : "text-[var(--color-text-secondary)] hover:text-[var(--color-text-title)]"
+                    }`}
+                  >
+                    <Gift size={13} />
+                    <span>Gratis / Recuperación (0 €)</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setAddMode("bono")}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center justify-center gap-1.5 whitespace-nowrap ${
+                      addMode === "bono"
+                        ? "bg-[var(--color-primary)] text-white shadow-sm"
+                        : "text-[var(--color-text-secondary)] hover:text-[var(--color-text-title)]"
+                    }`}
+                  >
+                    <UserPlus size={13} />
+                    <span>Con Bono (-1 clase)</span>
+                  </button>
+                </div>
 
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-2 flex-wrap">
-                        <span className="text-sm font-bold text-white truncate">
-                          {reserva.alumno_nombre}
-                        </span>
+                <div className="flex items-center justify-between sm:justify-end gap-2">
+                  <span className={`text-[11px] font-bold px-2.5 py-1 rounded-lg border whitespace-nowrap ${
+                    addMode === "cortesia"
+                      ? "bg-emerald-500/15 text-emerald-400 border-emerald-500/30"
+                      : "bg-cyan-500/15 text-cyan-300 border-cyan-500/30"
+                  }`}>
+                    {addMode === "cortesia"
+                      ? "0,00 € · Sin cobro en Pagos · Válido sin bono previo"
+                      : "Descuenta 1 clase del bono activo"}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setIsAddingStudent(false)}
+                    className="p-1 rounded-lg text-slate-400 hover:text-white cursor-pointer"
+                    aria-label="Cerrar panel de inscripción"
+                  >
+                    <X size={15} />
+                  </button>
+                </div>
+              </div>
 
-                        {/* Status Badge */}
-                        <span className={`text-[10px] font-mono font-bold px-2 py-0.5 rounded border flex items-center gap-1 ${
-                          isAssisted 
-                            ? "bg-emerald-500/20 text-emerald-300 border-emerald-500/40" 
-                            : "bg-cyan-500/20 text-cyan-300 border-cyan-500/40"
-                        }`}>
-                          {isAssisted ? (
-                            <>
-                              <CheckCircle2 size={11} />
-                              Asistencia Validada
-                            </>
+              {addMode === "cortesia" && (
+                <div className="flex flex-col sm:flex-row sm:items-center gap-2">
+                  <label className="text-[11px] font-bold text-[var(--color-text-secondary)] uppercase tracking-wider shrink-0" htmlFor="cortesia-motivo-select">
+                    Motivo:
+                  </label>
+                  <select
+                    id="cortesia-motivo-select"
+                    value={cortesiaMotivo}
+                    onChange={(e) => setCortesiaMotivo(e.target.value)}
+                    className="flex-1 bg-[var(--color-bg-card)] border border-[var(--color-border)] rounded-xl px-3 py-1.5 text-xs font-semibold text-[var(--color-text-title)] outline-none focus:border-emerald-400 cursor-pointer"
+                  >
+                    <option value="Recuperación clase pospuesta (0 €)">Recuperación clase pospuesta (0 €)</option>
+                    <option value="Cortesía / Invitación Recepción (0 €)">Cortesía / Invitación Recepción (0 €)</option>
+                    <option value="Clase de prueba gratuita (0 €)">Clase de prueba gratuita (0 €)</option>
+                  </select>
+                </div>
+              )}
+
+              <div className="relative">
+                <Search className="absolute left-3 top-2.5 text-slate-400" size={15} />
+                <input
+                  type="text"
+                  value={addSearch}
+                  onChange={(e) => setAddSearch(e.target.value)}
+                  placeholder={
+                    addMode === "cortesia"
+                      ? "Buscar cualquier alumno (nombre, DNI, teléfono o email — aunque nunca haya tenido bono)..."
+                      : "Buscar alumno con bono activo por nombre, DNI o teléfono..."
+                  }
+                  className="w-full bg-[var(--color-bg-card)] border border-[var(--color-border)] rounded-xl pl-9 pr-3 py-2 text-xs text-[var(--color-text-title)] placeholder-slate-400 outline-none focus:border-emerald-400"
+                />
+              </div>
+
+              {addSearchResults.length > 0 && (
+                <div className="border border-[var(--color-border)] rounded-xl divide-y divide-[var(--color-border)] max-h-44 overflow-y-auto bg-[var(--color-bg-card)]">
+                  {addSearchResults.map((s) => {
+                    const alreadyInSession = bookedStudentIdsSet.has(s.id);
+                    const isPickedCortesia = selectedCortesiaStudents.some((x) => x.id === s.id);
+                    const isPickedBono = selectedStudentToAdd?.id === s.id;
+                    const isPicked = addMode === "cortesia" ? isPickedCortesia : isPickedBono;
+
+                    return (
+                      <div
+                        key={s.id}
+                        onClick={() => {
+                          if (alreadyInSession) return;
+                          if (addMode === "cortesia") {
+                            toggleCortesiaStudentSelection(s);
+                          } else {
+                            setSelectedStudentToAdd(s);
+                          }
+                        }}
+                        className={`p-2.5 text-xs flex items-center justify-between gap-2 transition-colors ${
+                          alreadyInSession
+                            ? "opacity-55 cursor-not-allowed bg-slate-900/40"
+                            : isPicked
+                            ? "bg-emerald-500/15 text-[var(--color-text-title)] border-l-4 border-emerald-400 cursor-pointer"
+                            : "hover:bg-slate-800/50 text-[var(--color-text-body)] cursor-pointer"
+                        }`}
+                      >
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <strong className="text-[var(--color-text-title)] font-bold">{s.nombre_completo}</strong>
+                            <span className="text-slate-400 text-[11px] font-mono">
+                              {s.dni ? `DNI: ${s.dni}` : s.telefono || "Sin DNI"}
+                            </span>
+                          </div>
+                          <span className="text-[10.5px] text-slate-400 block">
+                            {s.plan_activo || "Sin Plan Activo"}
+                          </span>
+                        </div>
+
+                        <div className="shrink-0 flex items-center gap-2">
+                          {alreadyInSession ? (
+                            <span className="px-2 py-0.5 rounded-md bg-cyan-500/20 text-cyan-300 border border-cyan-500/30 text-[10px] font-bold">
+                              Ya inscrito
+                            </span>
+                          ) : addMode === "cortesia" ? (
+                            <span className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border ${
+                              isPickedCortesia
+                                ? "bg-emerald-500 text-slate-950 border-emerald-400"
+                                : "bg-emerald-500/10 text-emerald-400 border-emerald-500/30"
+                            }`}>
+                              {isPickedCortesia ? "✓ Seleccionado" : "+ Añadir (0 €)"}
+                            </span>
                           ) : (
-                            <>
-                              <Clock size={11} />
-                              Reserva Confirmada
-                            </>
+                            <span className="text-[11px] font-mono text-cyan-400 whitespace-nowrap">
+                              Saldo: {s.clases_restantes ?? 0} clases
+                            </span>
                           )}
-                        </span>
+                        </div>
                       </div>
+                    );
+                  })}
+                </div>
+              )}
 
-                      {/* Contact & Plan details */}
-                      <div className="flex items-center gap-2 text-[11px] text-slate-400 mt-0.5 flex-wrap">
-                        <span className="text-cyan-300 font-semibold flex items-center gap-1">
-                          <Calendar size={11} className="text-cyan-400" />
-                          Sesión: {reserva.fecha_formateada || formattedDate}
-                        </span>
-                        {reserva.alumno_plan && (
-                          <span>• Plan: <strong className="text-amber-300">{reserva.alumno_plan}</strong></span>
-                        )}
-                        {reserva.alumno_telefono && (
-                          <span>• Tel: {reserva.alumno_telefono}</span>
-                        )}
-                        {reserva.alumno_email && (
-                          <span>• {reserva.alumno_email}</span>
-                        )}
-                        {reserva.alumno_dni && (
-                          <span>• DNI: {reserva.alumno_dni}</span>
-                        )}
-                      </div>
-                    </div>
+              {addMode === "cortesia" && selectedCortesiaStudents.length > 0 && (
+                <div className="pt-2.5 border-t border-[var(--color-border)] space-y-2.5">
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    {selectedCortesiaStudents.map((st) => (
+                      <span
+                        key={st.id}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 text-xs font-bold"
+                      >
+                        <span>{st.nombre_completo}</span>
+                        <button
+                          type="button"
+                          onClick={() => toggleCortesiaStudentSelection(st)}
+                          className="hover:text-white cursor-pointer"
+                          aria-label={`Quitar ${st.nombre_completo}`}
+                        >
+                          <X size={12} />
+                        </button>
+                      </span>
+                    ))}
                   </div>
 
-                  {/* Action Buttons */}
-                  <div className="flex items-center gap-2 self-end sm:self-auto shrink-0 pt-1 sm:pt-0">
-                    {!isAssisted ? (
-                      <button
-                        type="button"
-                        disabled={isLoading}
-                        onClick={() => handleConfirmAsistencia(reserva)}
-                        className="px-3.5 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs shadow transition-all cursor-pointer flex items-center gap-1.5 active:scale-95 disabled:opacity-50"
-                        title="Pasar lista y registrar asistencia en Supabase"
-                      >
-                        <UserCheck size={14} />
-                        <span>✓ Pasar Lista / Presente</span>
-                      </button>
-                    ) : (
-                      <span className="px-3 py-1.5 rounded-lg bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 text-xs font-bold flex items-center gap-1.5">
-                        <CheckCircle2 size={14} />
-                        <span>✓ Presente (Lista Pasada)</span>
-                      </span>
-                    )}
-
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                    <span className="text-xs text-emerald-300 font-semibold">
+                      {selectedCortesiaStudents.length} {selectedCortesiaStudents.length === 1 ? "alumno seleccionado" : "alumnos seleccionados"} • Coste: 0,00 € • Quedarán {Math.max(0, plazasLibres - selectedCortesiaStudents.length)} / {totalCapacidad} plazas libres
+                    </span>
                     <button
                       type="button"
-                      disabled={cancellingId === reserva.id}
-                      onClick={() => promptCancelReserva(reserva)}
-                      className="px-3 py-1.5 rounded-lg bg-red-500/10 hover:bg-red-500/20 text-red-400 hover:text-red-300 border border-red-500/30 text-xs font-semibold transition-all cursor-pointer flex items-center gap-1 active:scale-95 disabled:opacity-50"
-                      title="Cancelar reserva y reintegrar 1 clase al saldo"
+                      disabled={isSubmittingAdd}
+                      onClick={handleAddCortesiaStudentsToSession}
+                      className="px-4 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs shadow-md shadow-emerald-500/20 transition-all cursor-pointer disabled:opacity-50 whitespace-nowrap"
                     >
-                      <X size={13} />
-                      <span>Cancelar</span>
+                      {isSubmittingAdd
+                        ? "Inscribiendo..."
+                        : `Confirmar Inscripción Gratuita (${selectedCortesiaStudents.length}) · 0 €`}
                     </button>
                   </div>
                 </div>
-              );
-            })
+              )}
+
+              {addMode === "bono" && selectedStudentToAdd && (
+                <div className="pt-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 border-t border-[var(--color-border)]">
+                  <span className="text-xs text-cyan-300 font-semibold">
+                    Seleccionado: {selectedStudentToAdd.nombre_completo} ({selectedStudentToAdd.plan_activo || "Bono"} • {selectedStudentToAdd.clases_restantes ?? 0} clases)
+                  </span>
+                  <button
+                    type="button"
+                    disabled={isSubmittingAdd}
+                    onClick={handleAddStudentToSession}
+                    className="px-4 py-2 rounded-xl bg-[var(--color-primary)] hover:brightness-110 text-white font-bold text-xs shadow transition-all cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                  >
+                    {isSubmittingAdd ? "Inscribiendo..." : "Confirmar con Bono (-1 clase)"}
+                  </button>
+                </div>
+              )}
+            </div>
           )}
+
+          {/* Attendees List */}
+          <div className="p-5 pt-1 space-y-2.5">
+            {reservas.length === 0 ? (
+              <div className="py-10 px-4 flex flex-col items-center justify-center text-center space-y-3 bg-[var(--color-bg)]/40 rounded-xl border border-dashed border-[var(--color-border)]">
+                <div className="w-12 h-12 rounded-2xl bg-cyan-500/10 text-cyan-400 flex items-center justify-center border border-cyan-500/20">
+                  <Users size={24} />
+                </div>
+                <div>
+                  <h4 className="text-sm sm:text-base font-bold text-[var(--color-text-title)]">0 reservas para este día</h4>
+                  <p className="text-xs text-[var(--color-text-secondary)] mt-1 max-w-sm">
+                    Todavía no hay alumnos apuntados para la sesión del <strong className="text-[var(--color-text-title)]">{formattedDate}</strong>. Las {totalCapacidad} plazas están disponibles.
+                  </p>
+                </div>
+                <div className="flex items-center gap-2 flex-wrap justify-center pt-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAddMode("cortesia");
+                      setIsAddingStudent(true);
+                    }}
+                    className="px-4 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer shadow-md"
+                  >
+                    <Gift size={14} />
+                    <span>Inscribir Alumno Gratis (0 €)</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAddMode("bono");
+                      setIsAddingStudent(true);
+                    }}
+                    className="px-4 py-2 rounded-xl bg-[var(--color-primary)] text-white text-xs font-bold hover:bg-[var(--color-primary)]/90 transition-all flex items-center gap-1.5 cursor-pointer shadow-md"
+                  >
+                    <UserPlus size={14} />
+                    <span>Inscribir con Bono</span>
+                  </button>
+                </div>
+              </div>
+            ) : filteredReservas.length === 0 ? (
+              <div className="py-8 text-center text-xs text-slate-400">
+                No se encontraron alumnos con el criterio de búsqueda "{searchTerm}".
+              </div>
+            ) : (
+              filteredReservas.map((reserva, idx) => {
+                const isAssisted = reserva.asistido || reserva.estado === "Asistida";
+
+                return (
+                  <div
+                    key={reserva.id}
+                    className={`p-3.5 rounded-xl border transition-all flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+                      isAssisted 
+                        ? "bg-emerald-950/25 border-emerald-500/40 hover:border-emerald-500/60" 
+                        : "bg-[var(--color-bg)] border-[var(--color-border)] hover:border-cyan-500/40"
+                    }`}
+                  >
+                    {/* Student Info */}
+                    <div className="flex items-center gap-3 min-w-0">
+                      <div className={`w-9 h-9 rounded-xl flex items-center justify-center font-bold text-xs shrink-0 border ${
+                        isAssisted 
+                          ? "bg-emerald-500/20 text-emerald-300 border-emerald-500/40" 
+                          : "bg-cyan-500/10 text-cyan-300 border-cyan-500/30"
+                      }`}>
+                        {idx + 1}
+                      </div>
+
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="text-sm font-bold text-[var(--color-text-title)]">
+                            {reserva.alumno_nombre}
+                          </span>
+
+                          <span className={`text-[10px] font-mono font-bold px-2 py-0.5 rounded border flex items-center gap-1 whitespace-nowrap ${
+                            isAssisted 
+                              ? "bg-emerald-500/20 text-emerald-300 border-emerald-500/40" 
+                              : "bg-cyan-500/20 text-cyan-300 border-cyan-500/40"
+                          }`}>
+                            {isAssisted ? (
+                              <>
+                                <CheckCircle2 size={11} />
+                                Asistencia Validada
+                              </>
+                            ) : (
+                              <>
+                                <Clock size={11} />
+                                Reserva Confirmada
+                              </>
+                            )}
+                          </span>
+
+                          {reserva.es_cortesia && (
+                            <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/35 whitespace-nowrap">
+                              Recuperación / Cortesía (0 €)
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="flex items-center gap-2 text-[11px] text-slate-400 mt-0.5 flex-wrap">
+                          <span className="text-cyan-400 font-semibold flex items-center gap-1">
+                            <Calendar size={11} className="text-cyan-400" />
+                            Sesión: {reserva.fecha_formateada || formattedDate}
+                          </span>
+                          {reserva.alumno_plan && (
+                            <span>• Plan: <strong className={reserva.es_cortesia ? "text-emerald-300" : "text-amber-300"}>{reserva.alumno_plan}</strong></span>
+                          )}
+                          {reserva.alumno_telefono && (
+                            <span>• Tel: {reserva.alumno_telefono}</span>
+                          )}
+                          {reserva.alumno_dni && (
+                            <span>• DNI: {reserva.alumno_dni}</span>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Action Buttons */}
+                    <div className="flex items-center gap-2 self-end sm:self-auto shrink-0 pt-1 sm:pt-0">
+                      {!isAssisted ? (
+                        <button
+                          type="button"
+                          disabled={isLoading}
+                          onClick={() => handleConfirmAsistencia(reserva)}
+                          className="px-3.5 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs shadow transition-all cursor-pointer flex items-center gap-1.5 active:scale-95 disabled:opacity-50 whitespace-nowrap"
+                        >
+                          <UserCheck size={14} />
+                          <span>✓ Presente</span>
+                        </button>
+                      ) : (
+                        <span className="px-3 py-1.5 rounded-lg bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 text-xs font-bold flex items-center gap-1.5 whitespace-nowrap">
+                          <CheckCircle2 size={14} />
+                          <span>✓ Presente</span>
+                        </span>
+                      )}
+
+                      <button
+                        type="button"
+                        disabled={cancellingId === reserva.id}
+                        onClick={() => promptCancelReserva(reserva)}
+                        className="px-3 py-1.5 rounded-lg bg-red-500/10 hover:bg-red-500/20 text-red-400 hover:text-red-300 border border-red-500/30 text-xs font-semibold transition-all cursor-pointer flex items-center gap-1 active:scale-95 disabled:opacity-50 whitespace-nowrap"
+                      >
+                        <X size={13} />
+                        <span>Cancelar</span>
+                      </button>
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
         </div>
 
         {/* Modal Footer */}
         <div className="p-4 border-t border-[var(--color-border)] bg-[var(--color-bg)]/80 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-slate-400">
           <div className="flex items-center gap-2">
             <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
-            <span>Sincronizado en tiempo real con la app de alumnos (`df_reservas_updated`)</span>
+            <span>Aforo sincronizado en tiempo real con la app de alumnos</span>
           </div>
           <button
             type="button"
@@ -1099,7 +1531,7 @@ export default function OpenClassAsistentesModal({
                 <AlertTriangle size={20} />
               </div>
               <div>
-                <h3 className="text-base font-bold text-white">¿Cancelar Reserva Presencial?</h3>
+                <h3 className="text-base font-bold text-white">¿Cancelar Reserva?</h3>
                 <p className="text-xs text-slate-400">
                   {confirmCancelModal.reserva.alumno_nombre}
                 </p>
@@ -1109,16 +1541,20 @@ export default function OpenClassAsistentesModal({
             <p className="text-xs text-slate-300 leading-relaxed">
               Estás a punto de cancelar la reserva para la sesión de <strong>"{confirmCancelModal.reserva.nombre_clase}"</strong> del <strong>{formattedDate}</strong>.
               <br /><br />
-              Se <strong className="text-emerald-400">reintegrará automáticamente 1 clase</strong> al saldo de bono del alumno en el sistema y se liberará 1 plaza en el aforo.
+              {confirmCancelModal.reserva.es_cortesia ? (
+                <span>Se liberará 1 plaza en el aforo de esta sesión (reserva gratuita de 0,00 € sin impacto en bonos ni caja).</span>
+              ) : (
+                <span>Se <strong className="text-emerald-400">reintegrará automáticamente 1 clase</strong> al saldo de bono del alumno y se liberará 1 plaza en el aforo.</span>
+              )}
             </p>
 
             {!isReservaCancelable(confirmCancelModal.reserva).cancelable && (
               <div className="p-3 rounded-xl bg-amber-500/15 border border-amber-500/30 text-xs text-amber-200 flex items-start gap-2">
                 <AlertTriangle size={15} className="text-amber-400 shrink-0 mt-0.5" />
                 <div className="space-y-0.5">
-                  <strong className="text-amber-300 block">Normativa de 24h: Bloqueada para el alumno</strong>
+                  <strong className="text-amber-300 block">Cancelación administrativa en Recepción</strong>
                   <p className="text-[11px] text-amber-200/90 leading-tight">
-                    Faltan menos de 24h para esta sesión. El alumno no puede cancelarla desde su app móvil. Esta acción constituye una cancelación y devolución administrativa excepcional.
+                    Faltan menos de 5h para esta sesión; Recepción autoriza la liberación excepcional de la plaza.
                   </p>
                 </div>
               </div>
@@ -1137,7 +1573,7 @@ export default function OpenClassAsistentesModal({
                 onClick={handleExecuteCancelarReserva}
                 className="px-4 py-2 rounded-xl bg-red-600 hover:bg-red-500 text-white text-xs font-bold shadow-lg shadow-red-600/30 cursor-pointer"
               >
-                Sí, Cancelar y Reembolsar
+                {confirmCancelModal.reserva.es_cortesia ? "Sí, Cancelar Plaza Gratuita" : "Sí, Cancelar y Reembolsar"}
               </button>
             </div>
           </div>
@@ -1157,19 +1593,19 @@ export default function OpenClassAsistentesModal({
                   <div>
                     <h3 className="text-base font-bold text-white">¿Suspender Sesión Manualmente?</h3>
                     <p className="text-xs text-slate-400">
-                      {clase.nombre_clase} • {formattedDate}
+                      {activeClase.nombre_clase} • {formattedDate}
                     </p>
                   </div>
                 </div>
 
                 <div className="p-3.5 rounded-xl bg-rose-950/30 border border-rose-500/30 text-xs text-rose-200 space-y-2">
                   <p className="leading-relaxed">
-                    Vas a suspender la sesión de <strong className="text-white">{clase.nombre_clase}</strong> prevista para el <strong className="text-white">{formattedDate}</strong> ({clase.hora_inicio} - {clase.hora_fin}h).
+                    Vas a suspender la sesión de <strong className="text-white">{activeClase.nombre_clase}</strong> prevista para el <strong className="text-white">{formattedDate}</strong> ({activeClase.hora_inicio} - {activeClase.hora_fin}h).
                   </p>
                   <ul className="list-disc list-inside space-y-1 text-rose-200/90 text-[11px]">
                     <li>Se cancelarán <strong className="text-white font-mono">{reservas.length}</strong> reserva(s) confirmada(s).</li>
-                    <li>Se <strong className="text-emerald-400 font-semibold">reembolsará automáticamente +1 clase</strong> a los bonos de cada alumno inscrito.</li>
-                    <li>La clase aparecerá como <strong className="text-white">Suspendida por Administración</strong> en la app móvil de alumnos.</li>
+                    <li>Se reembolsará automáticamente +1 clase a los alumnos con bono de pago.</li>
+                    <li>La clase aparecerá como <strong className="text-white">Suspendida por Administración</strong> en la app móvil.</li>
                   </ul>
                 </div>
 
@@ -1228,7 +1664,7 @@ export default function OpenClassAsistentesModal({
                   <div>
                     <h3 className="text-base font-bold text-white">¿Reactivar Sesión?</h3>
                     <p className="text-xs text-slate-400">
-                      {clase.nombre_clase} • {formattedDate}
+                      {activeClase.nombre_clase} • {formattedDate}
                     </p>
                   </div>
                 </div>

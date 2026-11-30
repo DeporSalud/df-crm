@@ -5,7 +5,7 @@ import Link from "next/link";
 import { supabase } from "@/lib/supabase/client";
 import { useSede } from "@/context/SedeContext";
 import { subscribeSyncEvent, publishSyncEvent } from "@/lib/syncEventBus";
-import { Users, Search, Trash2, Edit3, Sparkles, Clock, Calendar, CalendarDays, AlertCircle, CheckCircle2, AlertTriangle, RefreshCw, KeyRound, Flame } from "lucide-react";
+import { Users, Search, Trash2, Edit3, Sparkles, Clock, Calendar, CalendarDays, AlertCircle, CheckCircle2, AlertTriangle, RefreshCw, KeyRound, Flame, Gift } from "lucide-react";
 import AppModal, { ModalState } from "@/components/AppModal";
 import OpenClassAsistentesModal from "@/components/OpenClassAsistentesModal";
 import {
@@ -239,10 +239,14 @@ export default function ClasesPage() {
     isOpen: boolean;
     clase: any | null;
     calendarDay: CalendarDayItem | null;
+    initialAddMode?: "cortesia" | "bono" | null;
+    allowClassSwitch?: boolean;
   }>({
     isOpen: false,
     clase: null,
-    calendarDay: null
+    calendarDay: null,
+    initialAddMode: null,
+    allowClassSwitch: false
   });
   
   // Modal State for Dialogs / Alerts / Confirmations
@@ -827,7 +831,7 @@ export default function ClasesPage() {
     setIsRosterLoading(false);
   };
 
-  const handleViewRoster = async (clase: ClaseCuadrante) => {
+  const handleViewRoster = async (clase: ClaseCuadrante, initialAddMode: "cortesia" | "bono" | null = null) => {
     const isOC = isClassOpenClass(clase);
 
     if (isOC) {
@@ -838,7 +842,9 @@ export default function ClasesPage() {
       setOpenClassModalState({
         isOpen: true,
         clase,
-        calendarDay: chosenDay
+        calendarDay: chosenDay,
+        initialAddMode,
+        allowClassSwitch: false
       });
       return;
     }
@@ -1272,9 +1278,17 @@ export default function ClasesPage() {
                       </td>
                       <td className="py-3 px-4 text-right">
                         <div className="flex justify-end items-center gap-1.5 flex-wrap">
-                          {/* BOTÓN VER ALUMNOS / RESERVAS / SUSPENDER */}
+                          {/* BOTÓN VER ALUMNOS / RESERVAS / GRATIS 0€ / SUSPENDER */}
                           {isOC ? (
                             <>
+                              <button 
+                                onClick={() => handleViewRoster(item, "cortesia")}
+                                className="flex items-center gap-1 text-emerald-300 hover:bg-emerald-500 hover:text-slate-950 transition-all text-xs font-bold bg-emerald-500/15 px-2.5 py-1 rounded-lg border border-emerald-500/35 shadow-sm cursor-pointer whitespace-nowrap"
+                                title="Inscribir alumnos de forma gratuita o por recuperación (0 €) en cualquier fecha"
+                              >
+                                <Gift className="w-3.5 h-3.5" />
+                                <span>+ Gratis (0 €)</span>
+                              </button>
                               <button 
                                 onClick={() => handleViewRoster(item)}
                                 className="flex items-center gap-1 text-cyan-300 hover:bg-cyan-500 hover:text-slate-950 transition-all text-xs font-bold bg-cyan-500/10 px-2.5 py-1 rounded-lg border border-cyan-500/30 shadow-sm cursor-pointer whitespace-nowrap"
@@ -2000,9 +2014,20 @@ export default function ClasesPage() {
       {/* Modal especializado para Open Class por Días de Calendario y Pase de Lista */}
       <OpenClassAsistentesModal
         isOpen={openClassModalState.isOpen}
-        onClose={() => setOpenClassModalState({ isOpen: false, clase: null, calendarDay: null })}
+        onClose={() =>
+          setOpenClassModalState({
+            isOpen: false,
+            clase: null,
+            calendarDay: null,
+            initialAddMode: null,
+            allowClassSwitch: false
+          })
+        }
         clase={openClassModalState.clase}
         calendarDay={openClassModalState.calendarDay}
+        initialAddMode={openClassModalState.initialAddMode}
+        allowClassSwitch={openClassModalState.allowClassSwitch}
+        openClassesCatalog={clases.filter(isClassOpenClass)}
         onReservationChanged={() => {
           fetchClasesAndEnrollments();
         }}

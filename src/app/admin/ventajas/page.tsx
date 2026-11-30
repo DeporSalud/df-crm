@@ -44,9 +44,13 @@ import {
 import { registrarNuevoPago } from "@/lib/pagosService";
 import { logActivity } from "@/lib/activityLogger";
 import AppModal, { ModalState } from "@/components/AppModal";
+import OpenClassAsistentesModal from "@/components/OpenClassAsistentesModal";
 import { supabase } from "@/lib/supabase/client";
-import { calculateBonoExpirationDate, subtractOneCalendarMonthMadrid } from "@/lib/matriculaService";
-import { getMadridDateISO } from "@/lib/timezones";
+import { calculateBonoExpirationDate, subtractOneCalendarMonthMadrid, isRegularClassStudent } from "@/lib/matriculaService";
+import { getMadridDateISO, getEndOfDayMadrid } from "@/lib/timezones";
+import { parseStudentBonoMeta, upsertStudentBonoMetaInDireccion } from "@/lib/teacherRegistryService";
+import { studentMatchesSearchQuery } from "@/lib/identityUtils";
+import { isPilatesProfile } from "@/lib/pilatesService";
 
 export default function AdminVentajasPage() {
   const [items, setItems] = useState<VentajaItem[]>([]);
@@ -74,17 +78,22 @@ export default function AdminVentajasPage() {
   const [formIcono, setFormIcono] = useState<"sudadera" | "camiseta" | "mochila" | "botella" | "bono" | "fisio" | "tienda">("sudadera");
   const [formActivo, setFormActivo] = useState(true);
 
-  // Modal State for New Bono Alumno
+  // Modal State for New Bono Alumno (supports any student in DB, including 0€ Cortesía / Recuperación)
   const [isBonoModalOpen, setIsBonoModalOpen] = useState(false);
+  const [allDirectoryStudents, setAllDirectoryStudents] = useState<any[]>([]);
+  const [selectedBonoStudent, setSelectedBonoStudent] = useState<any | null>(null);
   const [bonoFormAlumno, setBonoFormAlumno] = useState("");
   const [bonoFormDni, setBonoFormDni] = useState("");
   const [bonoFormTelefono, setBonoFormTelefono] = useState("");
-  const [bonoFormTipo, setBonoFormTipo] = useState("Bono 10 Clases Open Class");
-  const [bonoFormClases, setBonoFormClases] = useState(10);
-  const [bonoFormPrecio, setBonoFormPrecio] = useState(79.00);
-  const [bonoFormSede, setBonoFormSede] = useState<"tejar" | "castilla">("tejar");
+  const [bonoFormTipo, setBonoFormTipo] = useState("Clase Suelta Cortesía / Recuperación (0 €)");
+  const [bonoFormClases, setBonoFormClases] = useState(1);
+  const [bonoFormPrecio, setBonoFormPrecio] = useState(0);
+  const [bonoFormSede, setBonoFormSede] = useState<"tejar" | "castilla">("castilla");
   const [bonoFormDias, setBonoFormDias] = useState(30);
-  const [bonoRegistrarCobro, setBonoRegistrarCobro] = useState(true);
+  const [bonoRegistrarCobro, setBonoRegistrarCobro] = useState(false);
+
+  // Direct Open Class Free Enrollment Modal State
+  const [isOpenClassGratisModalOpen, setIsOpenClassGratisModalOpen] = useState(false);
 
   // Modal State for Recharge Bono
   const [isRecargaModalOpen, setIsRecargaModalOpen] = useState(false);
@@ -101,13 +110,17 @@ export default function AdminVentajasPage() {
     const localBonos = getBonosAlumnos();
 
     try {
-      const { data: dbStudents } = await supabase
-        .from("alumnos")
-        .select("*")
-        .neq("sede", "pilates");
+      const [chunk1, chunk2] = await Promise.all([
+        supabase.from("alumnos").select("*").neq("sede", "pilates").range(0, 999),
+        supabase.from("alumnos").select("*").neq("sede", "pilates").range(1000, 2499)
+      ]);
+      const dbStudents = [...(chunk1.data || []), ...(chunk2.data || [])].filter(
+        (s: any) => !isPilatesProfile(s)
+      );
+      setAllDirectoryStudents(dbStudents);
 
       if (dbStudents && dbStudents.length > 0) {
-        // Filter students that have an active bono / promo or remaining classes (excluding Solo Pilates)
+        // Filter students that have an active bono / promo / courtesy class or remaining classes (excluding Solo Pilates)
         const bonoStudents = dbStudents.filter((s: any) => {
           const sede = String(s?.sede || "").trim().toLowerCase();
           if (sede === "pilates" || sede === "solo_pilates" || sede === "deporsalud") return false;
@@ -115,35 +128,65 @@ export default function AdminVentajasPage() {
           if (String(s?.nfc_token || "").trim().toUpperCase().startsWith("PIL-")) return false;
           const plan = (s.plan_activo || "").toLowerCase();
           if (plan.startsWith("solo pilates")) return false;
+          const bonoMeta = parseStudentBonoMeta(s.direccion);
           const hasClases = typeof s.clases_restantes === "number" && s.clases_restantes > 0;
-          const isBonoOrPromo = plan.includes("bono") || 
-                                plan.includes("promo") || 
-                                plan.includes("open") || 
-                                plan.includes("suelta") || 
-                                plan.includes("sesion") ||
-                                (plan.includes("clases") && !plan.includes("regular"));
+          const isBonoOrPromo =
+            plan.includes("bono") ||
+            plan.includes("promo") ||
+            plan.includes("open") ||
+            plan.includes("suelta") ||
+            plan.includes("sesion") ||
+            plan.includes("cortes") ||
+            plan.includes("recupera") ||
+            Boolean(bonoMeta && (bonoMeta.es_cortesia || typeof bonoMeta.ultimo_importe === "number")) ||
+            (plan.includes("clases") && !plan.includes("regular"));
           return hasClases || isBonoOrPromo;
         });
 
         const todayStr = new Date().toISOString().slice(0, 10);
 
         const mappedFromDb: BonoAlumno[] = bonoStudents.map((s: any) => {
-          const plan = s.plan_activo || "Bono de Clases";
+          const bonoMeta = parseStudentBonoMeta(s.direccion);
+          const localOverride = localBonos.find(lb => lb.alumno_id === s.id || lb.id === `bono_db_${s.id}`);
+          const rawPlan = s.plan_activo || "Bono de Clases";
+          const plan =
+            rawPlan.toLowerCase().includes("regular") && bonoMeta?.tipo_bono
+              ? bonoMeta.tipo_bono
+              : rawPlan;
           const planLower = plan.toLowerCase();
           
           let totalClases = 4;
-          if (planLower.includes("12")) totalClases = 12;
+          if (bonoMeta && typeof bonoMeta.total_clases === "number" && bonoMeta.total_clases > 0) {
+            totalClases = bonoMeta.total_clases;
+          } else if (localOverride && typeof localOverride.total_clases === "number" && localOverride.total_clases > 0) {
+            totalClases = localOverride.total_clases;
+          } else if (planLower.includes("12")) totalClases = 12;
           else if (planLower.includes("10")) totalClases = 10;
           else if (planLower.includes("8")) totalClases = 8;
           else if (planLower.includes("4")) totalClases = 4;
-          else if (planLower.includes("suelta") || planLower.includes("1 clase")) totalClases = 1;
+          else if (planLower.includes("suelta") || planLower.includes("1 clase") || planLower.includes("cortes") || planLower.includes("recupera")) totalClases = 1;
           else if (typeof s.clases_restantes === "number" && s.clases_restantes > 4) totalClases = s.clases_restantes;
 
           const clasesRestantes = typeof s.clases_restantes === "number" ? s.clases_restantes : 0;
+          if (clasesRestantes > totalClases) totalClases = clasesRestantes;
           const clasesConsumidas = Math.max(0, totalClases - clasesRestantes);
 
+          // Explicit numeric check so 0,00 € NEVER turns into 45,00 €
           let precio = 45.00;
-          if (planLower.includes("promo")) {
+          if (bonoMeta && typeof bonoMeta.ultimo_importe === "number") {
+            precio = bonoMeta.ultimo_importe;
+          } else if (localOverride && typeof localOverride.precio_pagado === "number") {
+            precio = localOverride.precio_pagado;
+          } else if (
+            planLower.includes("cortes") ||
+            planLower.includes("recupera") ||
+            planLower.includes("gratis") ||
+            planLower.includes("0€") ||
+            planLower.includes("0 €") ||
+            planLower.includes("0,00")
+          ) {
+            precio = 0.00;
+          } else if (planLower.includes("promo")) {
             if (planLower.includes("no alumno")) {
               if (planLower.includes("12")) precio = 55.00;
               else if (planLower.includes("8")) precio = 42.00;
@@ -165,7 +208,6 @@ export default function AdminVentajasPage() {
 
           // Calculate expiry
           let fechaCaducidad = "2026-09-30";
-          const localOverride = localBonos.find(lb => lb.alumno_id === s.id || lb.id === `bono_db_${s.id}`);
           if (planLower.includes("promo") || planLower.includes("septiembre")) {
             fechaCaducidad = "2026-09-30";
           } else {
@@ -387,19 +429,21 @@ export default function AdminVentajasPage() {
     const isBono = sol.ventaja_titulo.toLowerCase().includes("bono");
     const sedePago = (sol.sede === "castilla" || sol.sede === "alcorcon") ? "castilla" : "tejar";
 
-    // 1. Asiento en el Libro Diario de Pagos
-    registrarNuevoPago({
-      alumno_id: sol.alumno_id,
-      alumno_nombre: sol.alumno_nombre,
-      alumno_telefono: sol.alumno_telefono,
-      concepto: `Entrega ${isBono ? "Bono" : "Merchandising"}: ${sol.ventaja_titulo}${sol.talla_elegida ? ` (Talla: ${sol.talla_elegida})` : ''}`,
-      categoria: isBono ? "bono" : "merchandising",
-      importe: cleanPrice,
-      metodo_pago: "Efectivo",
-      sede: sedePago,
-      atendido_por: sedePago === "tejar" ? "Recepción Studio 1" : "Recepción Studio 2",
-      notas: `Entrega en mostrador de solicitud #${sol.id}`
-    });
+    // 1. Asiento en el Libro Diario de Pagos (solo si el importe es > 0 €)
+    if (cleanPrice > 0) {
+      registrarNuevoPago({
+        alumno_id: sol.alumno_id,
+        alumno_nombre: sol.alumno_nombre,
+        alumno_telefono: sol.alumno_telefono,
+        concepto: `Entrega ${isBono ? "Bono" : "Merchandising"}: ${sol.ventaja_titulo}${sol.talla_elegida ? ` (Talla: ${sol.talla_elegida})` : ''}`,
+        categoria: isBono ? "bono" : "merchandising",
+        importe: cleanPrice,
+        metodo_pago: "Efectivo",
+        sede: sedePago,
+        atendido_por: sedePago === "tejar" ? "Recepción Studio 1" : "Recepción Studio 2",
+        notas: `Entrega en mostrador de solicitud #${sol.id}`
+      });
+    }
 
     // 2. Registro de Auditoría
     logActivity({
@@ -516,17 +560,38 @@ export default function AdminVentajasPage() {
     e.preventDefault();
     if (!recargaBonoId) return;
 
+    const importeRecarga = Number.isFinite(Number(recargaPrecio)) ? Math.max(0, Number(recargaPrecio)) : 0;
     const targetBono = bonos.find(b => b.id === recargaBonoId);
-    const updated = recargarSesionesBono(recargaBonoId, recargaClases, recargaPrecio);
+    const updated = recargarSesionesBono(targetBono || recargaBonoId, recargaClases, importeRecarga);
+    const nowISO = new Date().toISOString();
     
     if (targetBono?.alumno_id) {
       try {
-        const newClasses = (targetBono.clases_restantes || 0) + recargaClases;
+        const { data: freshSt } = await supabase
+          .from("alumnos")
+          .select("id, clases_restantes, direccion")
+          .eq("id", targetBono.alumno_id)
+          .maybeSingle();
+
+        const curRestantes = typeof freshSt?.clases_restantes === "number"
+          ? freshSt.clases_restantes
+          : (targetBono.clases_restantes || 0);
+        const newClasses = Math.max(0, curRestantes) + recargaClases;
+        const nextDir = upsertStudentBonoMetaInDireccion(freshSt?.direccion, {
+          ultimo_importe: importeRecarga,
+          es_cortesia: importeRecarga === 0,
+          tipo_bono: targetBono.tipo_bono,
+          total_clases: (targetBono.total_clases || 0) + recargaClases,
+          fecha: nowISO,
+          motivo: importeRecarga === 0 ? "Recarga gratuita / recuperación en recepción" : undefined
+        });
+
         await supabase
           .from("alumnos")
           .update({
             clases_restantes: newClasses,
-            creado_en: new Date().toISOString()
+            creado_en: nowISO,
+            ...(nextDir !== null ? { direccion: nextDir } : {})
           })
           .eq("id", targetBono.alumno_id);
       } catch (e) {
@@ -536,15 +601,15 @@ export default function AdminVentajasPage() {
 
     const bonoRef = updated || targetBono;
     if (bonoRef) {
-      // Registrar cobro de la recarga en el libro de pagos
-      if (recargaPrecio > 0) {
+      // Registrar cobro de la recarga en el libro de pagos ÚNICAMENTE cuando el importe es > 0 € (jamás inflar caja en recargas de 0 €)
+      if (importeRecarga > 0) {
         registrarNuevoPago({
           alumno_id: bonoRef.alumno_id,
           alumno_nombre: bonoRef.alumno_nombre,
           alumno_telefono: bonoRef.alumno_telefono,
           concepto: `Recarga Bono: +${recargaClases} Clases (${bonoRef.tipo_bono})`,
           categoria: "bono",
-          importe: recargaPrecio,
+          importe: importeRecarga,
           metodo_pago: "Efectivo",
           sede: bonoRef.sede,
           atendido_por: bonoRef.sede === "tejar" ? "Recepción Studio 1" : "Recepción Studio 2",
@@ -555,14 +620,18 @@ export default function AdminVentajasPage() {
       logActivity({
         origen: "recepcion",
         tipo_evento: "edicion_alumno",
-        descripcion: `Recarga de bono (+${recargaClases} clases) para ${bonoRef.alumno_nombre}`,
+        descripcion: `Recarga de bono (+${recargaClases} clases • ${importeRecarga.toFixed(2)}€) para ${bonoRef.alumno_nombre}`,
         usuario_afectado: bonoRef.alumno_nombre,
         sede: bonoRef.sede === "tejar" ? "Studio 1 Plaza El Tejar" : "Studio 2 Paseo Castilla"
       });
 
       setIsRecargaModalOpen(false);
       await loadData();
-      showToast(`✓ Bono recargado (+${recargaClases} clases) y cobro registrado`);
+      showToast(
+        importeRecarga === 0
+          ? `✓ +${recargaClases} clase(s) gratuita(s) añadida(s) a ${bonoRef.alumno_nombre} (0,00 € · sin cobro en Pagos)`
+          : `✓ Bono recargado (+${recargaClases} clases) y cobro de ${importeRecarga.toFixed(2)}€ registrado`
+      );
     }
   };
 
@@ -595,51 +664,103 @@ export default function AdminVentajasPage() {
     e.preventDefault();
     if (!bonoFormAlumno.trim() || bonoFormClases <= 0) return;
 
-    // Check if student exists in Supabase to link
-    let linkedStudentId: string | undefined = undefined;
+    const importeEmitido = Number.isFinite(Number(bonoFormPrecio)) ? Math.max(0, Number(bonoFormPrecio)) : 0;
+    const nowISO = new Date().toISOString();
+
+    // Link existing student from autocomplete selection or accent-insensitive directory lookup (even if they NEVER had a bono!)
+    let targetStudent: any | null = selectedBonoStudent;
+    if (!targetStudent) {
+      const exactMatch = allDirectoryStudents.find(
+        (s) =>
+          (bonoFormDni.trim() && String(s.dni || "").toLowerCase() === bonoFormDni.trim().toLowerCase()) ||
+          String(s.nombre_completo || "").trim().toLowerCase() === bonoFormAlumno.trim().toLowerCase()
+      );
+      if (exactMatch) targetStudent = exactMatch;
+    }
+
+    let linkedStudentId: string | undefined = targetStudent?.id;
     try {
-      const { data: found } = await supabase
-        .from("alumnos")
-        .select("id")
-        .ilike("nombre_completo", bonoFormAlumno.trim())
-        .maybeSingle();
-      if (found) {
-        linkedStudentId = found.id;
+      if (!targetStudent) {
+        const { data: found } = await supabase
+          .from("alumnos")
+          .select("*")
+          .ilike("nombre_completo", bonoFormAlumno.trim())
+          .maybeSingle();
+        if (found) {
+          targetStudent = found;
+          linkedStudentId = found.id;
+        }
+      }
+
+      if (targetStudent && linkedStudentId) {
+        const { data: freshRow } = await supabase
+          .from("alumnos")
+          .select("*")
+          .eq("id", linkedStudentId)
+          .maybeSingle();
+        const baseRow = freshRow || targetStudent;
+
+        const rawCur = typeof baseRow.clases_restantes === "number" ? baseRow.clases_restantes : 0;
+        const rawExp = calculateBonoExpirationDate(baseRow);
+        const isExpired = Boolean(rawExp && Date.now() > getEndOfDayMadrid(rawExp).getTime());
+        const validPrev = isExpired ? 0 : Math.max(0, rawCur);
+        const nextRestantes = validPrev + bonoFormClases;
+
+        // Preserve regular monthly plan if student is enrolled in regular courses so SEPA billing is untouched
+        const keepRegularPlan = isRegularClassStudent(baseRow);
+        const effectivePlanLabel =
+          importeEmitido === 0 && !bonoFormTipo.toLowerCase().includes("cortes") && !bonoFormTipo.toLowerCase().includes("recupera")
+            ? `${bonoFormTipo} (Cortesía 0 €)`
+            : bonoFormTipo;
+
+        const nextDir = upsertStudentBonoMetaInDireccion(baseRow.direccion, {
+          ultimo_importe: importeEmitido,
+          es_cortesia: importeEmitido === 0,
+          tipo_bono: effectivePlanLabel,
+          total_clases: nextRestantes,
+          fecha: nowISO,
+          motivo: importeEmitido === 0 ? "Asignación gratuita / recuperación en recepción" : undefined
+        });
+
         await supabase
           .from("alumnos")
           .update({
-            plan_activo: bonoFormTipo,
-            clases_restantes: bonoFormClases,
-            creado_en: new Date().toISOString()
+            ...(keepRegularPlan ? {} : { plan_activo: effectivePlanLabel }),
+            clases_restantes: nextRestantes,
+            creado_en: nowISO,
+            ...(nextDir !== null ? { direccion: nextDir } : {})
           })
-          .eq("id", found.id);
+          .eq("id", linkedStudentId);
       }
     } catch (e) {
       console.warn("Error finding/updating student in Supabase:", e);
     }
 
-    const nuevo = crearBonoAlumno({
+    crearBonoAlumno({
       alumno_id: linkedStudentId,
-      alumno_nombre: bonoFormAlumno.trim(),
-      alumno_dni: bonoFormDni.trim() || undefined,
-      alumno_telefono: bonoFormTelefono.trim() || undefined,
+      alumno_nombre: targetStudent?.nombre_completo || bonoFormAlumno.trim(),
+      alumno_dni: (targetStudent?.dni || bonoFormDni).trim() || undefined,
+      alumno_telefono: (targetStudent?.telefono || bonoFormTelefono).trim() || undefined,
       tipo_bono: bonoFormTipo,
       total_clases: bonoFormClases,
-      precio_pagado: bonoFormPrecio,
+      precio_pagado: importeEmitido,
       dias_validez: bonoFormDias,
       sede: bonoFormSede,
-      notas: "Bono emitido manualmente desde mostrador recepción"
+      notas: importeEmitido === 0
+        ? "Cortesía / recuperación emitida a 0,00 € desde recepción"
+        : "Bono emitido manualmente desde mostrador recepción"
     });
 
-    if (bonoRegistrarCobro && bonoFormPrecio > 0) {
+    // JAMÁS registrar cobro en Pagos & Facturación cuando el importe es 0,00 €
+    if (bonoRegistrarCobro && importeEmitido > 0) {
       registrarNuevoPago({
         alumno_id: linkedStudentId,
-        alumno_nombre: bonoFormAlumno.trim(),
-        alumno_dni: bonoFormDni.trim() || undefined,
-        alumno_telefono: bonoFormTelefono.trim() || undefined,
+        alumno_nombre: targetStudent?.nombre_completo || bonoFormAlumno.trim(),
+        alumno_dni: (targetStudent?.dni || bonoFormDni).trim() || undefined,
+        alumno_telefono: (targetStudent?.telefono || bonoFormTelefono).trim() || undefined,
         concepto: `Emisión ${bonoFormTipo} (${bonoFormClases} Clases)`,
         categoria: "bono",
-        importe: bonoFormPrecio,
+        importe: importeEmitido,
         metodo_pago: "Efectivo",
         sede: bonoFormSede,
         atendido_por: bonoFormSede === "tejar" ? "Recepción Studio 1" : "Recepción Studio 2",
@@ -650,14 +771,19 @@ export default function AdminVentajasPage() {
     logActivity({
       origen: "recepcion",
       tipo_evento: "edicion_alumno",
-      descripcion: `Nuevo bono emitido: ${bonoFormTipo} (${bonoFormPrecio}€) a ${bonoFormAlumno}`,
-      usuario_afectado: bonoFormAlumno,
+      descripcion: `Bono / clase asignada: ${bonoFormTipo} (${importeEmitido.toFixed(2)}€) a ${targetStudent?.nombre_completo || bonoFormAlumno}`,
+      usuario_afectado: targetStudent?.nombre_completo || bonoFormAlumno,
       sede: bonoFormSede === "tejar" ? "Studio 1 Plaza El Tejar" : "Studio 2 Paseo Castilla"
     });
 
     setIsBonoModalOpen(false);
+    setSelectedBonoStudent(null);
     await loadData();
-    showToast(`✓ Bono emitido para ${bonoFormAlumno} y registrado con éxito`);
+    showToast(
+      importeEmitido === 0
+        ? `✓ Clase(s) gratuita(s) asignada(s) a ${targetStudent?.nombre_completo || bonoFormAlumno} (0,00 € · sin cobro en Pagos)`
+        : `✓ Bono emitido para ${targetStudent?.nombre_completo || bonoFormAlumno} y registrado con éxito`
+    );
   };
 
   // Filter items for Tab 1 (Catálogo)
@@ -703,24 +829,35 @@ export default function AdminVentajasPage() {
           <p className="text-xs text-[var(--color-text-secondary)]">Gestión del catálogo oficial, reservas de alumnos y seguimiento de bonos de clases.</p>
         </div>
 
-        <div className="flex items-center gap-2.5">
+        <div className="flex items-center gap-2.5 flex-wrap">
+          <button
+            type="button"
+            onClick={() => setIsOpenClassGratisModalOpen(true)}
+            className="bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-bold px-4 py-2.5 rounded-xl transition-all shadow-lg shadow-emerald-500/20 flex items-center gap-2 shrink-0 cursor-pointer"
+          >
+            <Gift size={16} />
+            <span>Inscribir Gratis en Open Class (0 €)</span>
+          </button>
+
           {activeTab === "bonos" ? (
             <button
               onClick={() => {
+                setSelectedBonoStudent(null);
                 setBonoFormAlumno("");
                 setBonoFormDni("");
                 setBonoFormTelefono("");
-                setBonoFormTipo("Bono 10 Clases Open Class");
-                setBonoFormClases(10);
-                setBonoFormPrecio(79.00);
-                setBonoFormSede("tejar");
+                setBonoFormTipo("Clase Suelta Cortesía / Recuperación (0 €)");
+                setBonoFormClases(1);
+                setBonoFormPrecio(0);
+                setBonoFormSede("castilla");
                 setBonoFormDias(30);
+                setBonoRegistrarCobro(false);
                 setIsBonoModalOpen(true);
               }}
               className="bg-gradient-to-r from-amber-500 to-amber-600 hover:brightness-110 text-white text-xs font-bold px-4 py-2.5 rounded-xl transition-all shadow-lg shadow-amber-500/20 flex items-center gap-2 shrink-0 cursor-pointer"
             >
               <Ticket size={16} />
-              <span>Emitir Nuevo Bono a Alumno</span>
+              <span>Emitir Bono / Clase Gratis</span>
             </button>
           ) : (
             <button
@@ -1049,7 +1186,9 @@ export default function AdminVentajasPage() {
 
                           <td className="py-3.5 px-4 font-semibold text-white">
                             <div>{bono.tipo_bono}</div>
-                            <div className="text-[10px] text-slate-400 font-mono">Importe: {bono.precio_pagado.toFixed(2)}€</div>
+                            <div className={`text-[10px] font-mono ${bono.precio_pagado === 0 ? "text-emerald-400 font-bold" : "text-slate-400"}`}>
+                              {bono.precio_pagado === 0 ? "0,00 € · Cortesía / Recuperación" : `Importe: ${bono.precio_pagado.toFixed(2)}€`}
+                            </div>
                           </td>
 
                           <td className="py-3.5 px-4 text-center">
@@ -1485,17 +1624,18 @@ export default function AdminVentajasPage() {
         </div>
       )}
 
-      {/* MODAL 2: EMITIR NUEVO BONO A ALUMNO */}
+      {/* MODAL 2: EMITIR NUEVO BONO / CLASE GRATUITA A CUALQUIER ALUMNO */}
       {isBonoModalOpen && (
         <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 animate-in fade-in duration-200">
-          <div className="bg-[var(--color-bg-card)] border border-[var(--color-border)] rounded-3xl w-full max-w-lg p-6 space-y-4 shadow-2xl relative animate-in zoom-in-95 duration-200">
+          <div className="bg-[var(--color-bg-card)] border border-[var(--color-border)] rounded-3xl w-full max-w-lg max-h-[92vh] overflow-y-auto p-6 space-y-4 shadow-2xl relative animate-in zoom-in-95 duration-200">
             
             <div className="flex items-center justify-between border-b border-[var(--color-border)] pb-3">
               <div>
-                <span className="text-[10px] font-bold uppercase tracking-widest text-amber-400">EMISIÓN DE BONOS</span>
-                <h3 className="text-lg font-bold text-white">Vender / Asignar Bono a Alumno</h3>
+                <span className="text-[10px] font-bold uppercase tracking-widest text-emerald-400">BONOS Y CLASES OPEN CLASS</span>
+                <h3 className="text-lg font-bold text-white">Asignar Clase Gratis (0 €) o Bono a Alumno</h3>
               </div>
               <button
+                type="button"
                 onClick={() => setIsBonoModalOpen(false)}
                 className="text-slate-400 hover:text-white font-bold text-sm cursor-pointer"
               >
@@ -1504,18 +1644,103 @@ export default function AdminVentajasPage() {
             </div>
 
             <form onSubmit={handleCreateNuevoBono} className="space-y-3.5 text-xs">
-              <div>
-                <label className="text-slate-300 font-bold uppercase tracking-wider block mb-1">
-                  Nombre del Alumno *
+              {/* Quick Mode Selector: Gratis 0 € vs Venta Bono */}
+              <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-[var(--color-bg)] border border-[var(--color-border)]">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setBonoFormTipo("Clase Suelta Cortesía / Recuperación (0 €)");
+                    setBonoFormClases(1);
+                    setBonoFormPrecio(0);
+                    setBonoRegistrarCobro(false);
+                  }}
+                  className={`py-2 px-3 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                    Number(bonoFormPrecio) === 0
+                      ? "bg-emerald-500 text-slate-950 shadow-sm"
+                      : "text-slate-300 hover:text-white"
+                  }`}
+                >
+                  Cortesía / Recuperación (0,00 €)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setBonoFormTipo("Bono 4 Clases");
+                    setBonoFormClases(4);
+                    setBonoFormPrecio(45.00);
+                    setBonoRegistrarCobro(true);
+                  }}
+                  className={`py-2 px-3 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                    Number(bonoFormPrecio) > 0
+                      ? "bg-[var(--color-primary)] text-white shadow-sm"
+                      : "text-slate-300 hover:text-white"
+                  }`}
+                >
+                  Venta de Bono de Pago
+                </button>
+              </div>
+
+              {/* Buscador universal de cualquier alumno (aunque nunca haya tenido bono) */}
+              <div className="space-y-1.5">
+                <label className="text-slate-300 font-bold uppercase tracking-wider block">
+                  Alumno (incluye alumnos sin bono previo) *
                 </label>
-                <input
-                  type="text"
-                  required
-                  placeholder="Nombre y apellidos del alumno"
-                  value={bonoFormAlumno}
-                  onChange={(e) => setBonoFormAlumno(e.target.value)}
-                  className="w-full px-3 py-2 bg-[var(--color-bg)] border border-[var(--color-border)] rounded-xl text-white focus:outline-none focus:border-[var(--color-primary)]"
-                />
+                <div className="relative">
+                  <input
+                    type="text"
+                    required
+                    placeholder="Buscar por nombre, DNI, teléfono o email..."
+                    value={bonoFormAlumno}
+                    onChange={(e) => {
+                      setBonoFormAlumno(e.target.value);
+                      setSelectedBonoStudent(null);
+                    }}
+                    className="w-full px-3 py-2 bg-[var(--color-bg)] border border-[var(--color-border)] rounded-xl text-white focus:outline-none focus:border-emerald-400"
+                  />
+                  {selectedBonoStudent && (
+                    <span className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[10px] font-bold text-emerald-400 bg-emerald-500/15 px-2 py-0.5 rounded border border-emerald-500/30">
+                      ✓ Vinculado
+                    </span>
+                  )}
+                </div>
+
+                {!selectedBonoStudent && bonoFormAlumno.trim().length >= 2 && (
+                  (() => {
+                    const matches = allDirectoryStudents
+                      .filter((s) => studentMatchesSearchQuery(s, bonoFormAlumno))
+                      .slice(0, 6);
+                    if (matches.length === 0) return null;
+                    return (
+                      <div className="bg-[var(--color-bg)] border border-[var(--color-border)] rounded-xl divide-y divide-[var(--color-border)] max-h-40 overflow-y-auto shadow-xl">
+                        {matches.map((st) => (
+                          <div
+                            key={st.id}
+                            onClick={() => {
+                              setSelectedBonoStudent(st);
+                              setBonoFormAlumno(st.nombre_completo || "");
+                              setBonoFormDni(st.dni || "");
+                              setBonoFormTelefono(st.telefono || "");
+                              if (st.sede === "castilla" || st.sede === "tejar") {
+                                setBonoFormSede(st.sede);
+                              }
+                            }}
+                            className="p-2.5 hover:bg-[var(--color-bg-hover)] cursor-pointer flex items-center justify-between gap-2"
+                          >
+                            <div className="min-w-0">
+                              <span className="font-bold text-white block">{st.nombre_completo}</span>
+                              <span className="text-[10px] text-slate-400 font-mono">
+                                {st.dni || "Sin DNI"} • {st.telefono || "Sin tel."}
+                              </span>
+                            </div>
+                            <span className="text-[10px] font-semibold text-cyan-300 shrink-0">
+                              {st.plan_activo || "Sin Plan Activo"}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    );
+                  })()
+                )}
               </div>
 
               <div className="grid grid-cols-2 gap-3">
@@ -1548,24 +1773,48 @@ export default function AdminVentajasPage() {
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label className="text-slate-300 font-bold uppercase tracking-wider block mb-1">
-                    Tipo de Bono
+                    Tipo de Bono / Cortesía
                   </label>
                   <select
                     value={bonoFormTipo}
                     onChange={(e) => {
                       const val = e.target.value;
                       setBonoFormTipo(val);
-                      if (val.includes("4")) { setBonoFormClases(4); setBonoFormPrecio(45.00); }
-                      else if (val.includes("8")) { setBonoFormClases(8); setBonoFormPrecio(57.00); }
-                      else if (val.includes("3")) { setBonoFormClases(3); setBonoFormPrecio(45.00); }
-                      else { setBonoFormClases(10); setBonoFormPrecio(79.00); }
+                      if (val.includes("Cortesía") || val.includes("Recuperación")) {
+                        setBonoFormClases(1);
+                        setBonoFormPrecio(0);
+                        setBonoRegistrarCobro(false);
+                      } else if (val.includes("Suelta")) {
+                        setBonoFormClases(1);
+                        setBonoFormPrecio(15.00);
+                        setBonoRegistrarCobro(true);
+                      } else if (val.includes("4")) {
+                        setBonoFormClases(4);
+                        setBonoFormPrecio(45.00);
+                        setBonoRegistrarCobro(true);
+                      } else if (val.includes("8")) {
+                        setBonoFormClases(8);
+                        setBonoFormPrecio(57.00);
+                        setBonoRegistrarCobro(true);
+                      } else if (val.includes("3")) {
+                        setBonoFormClases(3);
+                        setBonoFormPrecio(45.00);
+                        setBonoRegistrarCobro(true);
+                      } else {
+                        setBonoFormClases(10);
+                        setBonoFormPrecio(79.00);
+                        setBonoRegistrarCobro(true);
+                      }
                     }}
                     className="w-full px-3 py-2 bg-[var(--color-bg)] border border-[var(--color-border)] rounded-xl text-white font-semibold outline-none cursor-pointer"
                   >
-                    <option value="Bono 4 Clases">Bono 4 Clases (45.00 €)</option>
-                    <option value="Bono 8 Clases">Bono 8 Clases (57.00 €)</option>
-                    <option value="Bono 10 Clases Open Class">Bono 10 Clases (79.00 €)</option>
-                    <option value="Bono Especial Masterclasses (3 Sesiones)">Bono 3 Masterclasses (45.00 €)</option>
+                    <option value="Clase Suelta Cortesía / Recuperación (0 €)">Clase Suelta Cortesía / Recuperación (0,00 €)</option>
+                    <option value="Bono Recuperación / Cortesía (0 €)">Bono Recuperación / Cortesía (0,00 €)</option>
+                    <option value="Clase Suelta Open Class">Clase Suelta Open Class (15,00 €)</option>
+                    <option value="Bono 4 Clases">Bono 4 Clases (45,00 €)</option>
+                    <option value="Bono 8 Clases">Bono 8 Clases (57,00 €)</option>
+                    <option value="Bono 10 Clases Open Class">Bono 10 Clases (79,00 €)</option>
+                    <option value="Bono Especial Masterclasses (3 Sesiones)">Bono 3 Masterclasses (45,00 €)</option>
                   </select>
                 </div>
 
@@ -1578,8 +1827,8 @@ export default function AdminVentajasPage() {
                     onChange={(e) => setBonoFormSede(e.target.value as "tejar" | "castilla")}
                     className="w-full px-3 py-2 bg-[var(--color-bg)] border border-[var(--color-border)] rounded-xl text-white font-semibold outline-none cursor-pointer"
                   >
-                    <option value="tejar">Studio 1 (Plaza El Tejar)</option>
                     <option value="castilla">Studio 2 (Paseo Castilla)</option>
+                    <option value="tejar">Studio 1 (Plaza El Tejar)</option>
                   </select>
                 </div>
               </div>
@@ -1601,7 +1850,7 @@ export default function AdminVentajasPage() {
 
                 <div>
                   <label className="text-slate-300 font-bold uppercase tracking-wider block mb-1">
-                    Precio Cobrado (€)
+                    Importe (€)
                   </label>
                   <input
                     type="number"
@@ -1609,7 +1858,12 @@ export default function AdminVentajasPage() {
                     min="0"
                     required
                     value={bonoFormPrecio}
-                    onChange={(e) => setBonoFormPrecio(parseFloat(e.target.value) || 0)}
+                    onChange={(e) => {
+                      const val = e.target.value === "" ? 0 : parseFloat(e.target.value);
+                      const clean = Number.isFinite(val) ? Math.max(0, val) : 0;
+                      setBonoFormPrecio(clean);
+                      if (clean === 0) setBonoRegistrarCobro(false);
+                    }}
                     className="w-full px-3 py-2 bg-[var(--color-bg)] border border-[var(--color-border)] rounded-xl text-white font-mono font-bold text-emerald-400 focus:outline-none focus:border-[var(--color-primary)]"
                   />
                 </div>
@@ -1628,18 +1882,24 @@ export default function AdminVentajasPage() {
                 </div>
               </div>
 
-              <div className="flex items-center gap-2 pt-1">
-                <input
-                  type="checkbox"
-                  id="bonoCobroCheckbox"
-                  checked={bonoRegistrarCobro}
-                  onChange={(e) => setBonoRegistrarCobro(e.target.checked)}
-                  className="rounded border-slate-700 bg-slate-800 text-[var(--color-primary)] cursor-pointer"
-                />
-                <label htmlFor="bonoCobroCheckbox" className="text-xs text-slate-300 font-semibold cursor-pointer">
-                  Registrar automáticamente el ingreso de {bonoFormPrecio.toFixed(2)}€ en el libro diario de caja
-                </label>
-              </div>
+              {Number(bonoFormPrecio) === 0 ? (
+                <div className="p-2.5 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 text-[11px] font-semibold">
+                  ✓ Importe fijado a 0,00 € (Cortesía / Recuperación): No se registrará ningún pago ni facturación en Caja.
+                </div>
+              ) : (
+                <div className="flex items-center gap-2 pt-1">
+                  <input
+                    type="checkbox"
+                    id="bonoCobroCheckbox"
+                    checked={bonoRegistrarCobro}
+                    onChange={(e) => setBonoRegistrarCobro(e.target.checked)}
+                    className="rounded border-slate-700 bg-slate-800 text-[var(--color-primary)] cursor-pointer"
+                  />
+                  <label htmlFor="bonoCobroCheckbox" className="text-xs text-slate-300 font-semibold cursor-pointer">
+                    Registrar automáticamente el ingreso de {Number(bonoFormPrecio).toFixed(2)}€ en el libro diario de caja
+                  </label>
+                </div>
+              )}
 
               <div className="pt-3 border-t border-[var(--color-border)] flex items-center justify-end gap-2.5">
                 <button
@@ -1651,9 +1911,13 @@ export default function AdminVentajasPage() {
                 </button>
                 <button
                   type="submit"
-                  className="px-5 py-2 rounded-xl bg-gradient-to-r from-amber-500 to-amber-600 hover:brightness-110 text-white text-xs font-bold transition-all shadow-md shadow-amber-500/20 cursor-pointer"
+                  className={`px-5 py-2 rounded-xl text-xs font-bold transition-all shadow-md cursor-pointer ${
+                    Number(bonoFormPrecio) === 0
+                      ? "bg-emerald-500 hover:bg-emerald-400 text-slate-950 shadow-emerald-500/20"
+                      : "bg-gradient-to-r from-amber-500 to-amber-600 hover:brightness-110 text-white shadow-amber-500/20"
+                  }`}
                 >
-                  Emitir Bono
+                  {Number(bonoFormPrecio) === 0 ? "Asignar Gratis (0,00 €)" : "Emitir Bono"}
                 </button>
               </div>
             </form>
@@ -1670,6 +1934,7 @@ export default function AdminVentajasPage() {
             <div className="flex items-center justify-between border-b border-[var(--color-border)] pb-3">
               <h3 className="text-lg font-bold text-white">Recargar Sesiones de Bono</h3>
               <button
+                type="button"
                 onClick={() => setIsRecargaModalOpen(false)}
                 className="text-slate-400 hover:text-white font-bold text-sm cursor-pointer"
               >
@@ -1678,6 +1943,37 @@ export default function AdminVentajasPage() {
             </div>
 
             <form onSubmit={handleSaveRecarga} className="space-y-3.5 text-xs">
+              <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-[var(--color-bg)] border border-[var(--color-border)]">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRecargaClases(1);
+                    setRecargaPrecio(0);
+                  }}
+                  className={`py-2 px-2.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                    Number(recargaPrecio) === 0
+                      ? "bg-emerald-500 text-slate-950 shadow-sm"
+                      : "text-slate-300 hover:text-white"
+                  }`}
+                >
+                  +1 Clase Gratis (0,00 €)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRecargaClases(4);
+                    setRecargaPrecio(45.00);
+                  }}
+                  className={`py-2 px-2.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                    Number(recargaPrecio) > 0
+                      ? "bg-[var(--color-primary)] text-white shadow-sm"
+                      : "text-slate-300 hover:text-white"
+                  }`}
+                >
+                  Recarga Pago (45,00 €)
+                </button>
+              </div>
+
               <div>
                 <label className="text-slate-300 font-bold uppercase tracking-wider block mb-1">
                   Nº de Clases a Añadir *
@@ -1702,10 +1998,21 @@ export default function AdminVentajasPage() {
                   min="0"
                   required
                   value={recargaPrecio}
-                  onChange={(e) => setRecargaPrecio(parseFloat(e.target.value) || 0)}
+                  onChange={(e) => {
+                    const val = e.target.value === "" ? 0 : parseFloat(e.target.value);
+                    setRecargaPrecio(Number.isFinite(val) ? Math.max(0, val) : 0);
+                  }}
                   className="w-full px-3 py-2 bg-[var(--color-bg)] border border-[var(--color-border)] rounded-xl text-white font-mono font-bold text-emerald-400 focus:outline-none focus:border-[var(--color-primary)]"
                 />
-                <p className="text-[10px] text-slate-400 mt-1">Se prorrogará automáticamente la fecha de caducidad por 30 días adicionales.</p>
+                {Number(recargaPrecio) === 0 ? (
+                  <p className="text-[11px] text-emerald-400 font-semibold mt-1.5">
+                    ✓ Importe 0,00 € (Recuperación / Cortesía): No se registrará ningún pago ni ingreso en Pagos.
+                  </p>
+                ) : (
+                  <p className="text-[10px] text-slate-400 mt-1">
+                    Se prorrogará automáticamente la fecha de caducidad por 30 días adicionales.
+                  </p>
+                )}
               </div>
 
               <div className="pt-3 border-t border-[var(--color-border)] flex items-center justify-end gap-2.5">
@@ -1718,9 +2025,13 @@ export default function AdminVentajasPage() {
                 </button>
                 <button
                   type="submit"
-                  className="px-5 py-2 rounded-xl bg-[var(--color-primary)] hover:bg-[var(--color-primary-hover)] text-white text-xs font-bold transition-all shadow-md shadow-[var(--color-primary)]/20 cursor-pointer"
+                  className={`px-5 py-2 rounded-xl text-xs font-bold transition-all shadow-md cursor-pointer ${
+                    Number(recargaPrecio) === 0
+                      ? "bg-emerald-500 hover:bg-emerald-400 text-slate-950 shadow-emerald-500/20"
+                      : "bg-[var(--color-primary)] hover:bg-[var(--color-primary-hover)] text-white shadow-[var(--color-primary)]/20"
+                  }`}
                 >
-                  Confirmar Recarga
+                  {Number(recargaPrecio) === 0 ? "Añadir Gratis (0,00 €)" : "Confirmar Recarga"}
                 </button>
               </div>
             </form>
@@ -1728,6 +2039,16 @@ export default function AdminVentajasPage() {
           </div>
         </div>
       )}
+
+      {/* Modal Directo de Inscripción Gratuita en Open Class por Fecha (ej. 17 Dic) */}
+      <OpenClassAsistentesModal
+        isOpen={isOpenClassGratisModalOpen}
+        onClose={() => setIsOpenClassGratisModalOpen(false)}
+        clase={null}
+        calendarDay={null}
+        initialAddMode="cortesia"
+        allowClassSwitch={true}
+      />
 
       {/* AppModal Component for confirmation alerts */}
       <AppModal modal={modal} onClose={() => setModal(prev => ({ ...prev, isOpen: false }))} />

@@ -188,42 +188,30 @@ export function evaluateReceptionAccess(
     (planLower.includes("bono") ||
       planLower.includes("suelta") ||
       planLower.includes("pack") ||
-      planLower.includes("promo"));
+      planLower.includes("promo") ||
+      planLower.includes("cortes") ||
+      planLower.includes("recupera"));
 
-  const hasEnrolledClasses = Boolean(
-    student.es_alumno_regular === true ||
-    (!isExplicitBonoPlan && Array.isArray(student.alumnos_clases) && student.alumnos_clases.length > 0) ||
-    (!isExplicitBonoPlan && Array.isArray(student.clases) && student.clases.length > 0)
-  );
-
-  const sinPlan = 
-    !hasEnrolledClasses && (
-      !student.plan_activo || 
-      planLower === "" || 
-      planLower.includes("sin plan") || 
-      planLower.includes("ningun") || 
-      planLower.includes("pendiente")
-    );
-
-  // 5. Determine if student is on a bono or regular membership
-  const isRegularOrUnlimited = 
-    hasEnrolledClasses ||
-    isExplicitRegularPlan ||
-    (!isExplicitBonoPlan && student.clases_restantes === null);
-
-  const isBono = 
-    !isRegularOrUnlimited && (
-      isExplicitBonoPlan ||
-      (student.clases_restantes !== null && student.clases_restantes !== undefined)
-    );
-
-  // 6. Check for expired or exhausted bono (saldo <= 0 without a pre-booked Open Class for today in Europe/Madrid)
   const todayMadridISO = new Intl.DateTimeFormat("en-CA", {
     timeZone: "Europe/Madrid",
     year: "numeric",
     month: "2-digit",
     day: "2-digit"
   }).format(new Date());
+
+  const isCortesiaAcRow = (ac: any): boolean =>
+    Boolean(ac?.asignado_en && /\.777\d*(?:Z|[+-])/i.test(String(ac.asignado_en)));
+
+  const hasRegularEnrolledClasses = Boolean(
+    Array.isArray(student.alumnos_clases) &&
+    student.alumnos_clases.some((ac: any) => !isCortesiaAcRow(ac))
+  );
+
+  const hasEnrolledClasses = Boolean(
+    student.es_alumno_regular === true ||
+    (!isExplicitBonoPlan && hasRegularEnrolledClasses) ||
+    (!isExplicitBonoPlan && Array.isArray(student.clases) && student.clases.length > 0)
+  );
 
   const hasPreBookedToday = Boolean(
     Array.isArray(student.alumnos_clases) &&
@@ -234,17 +222,50 @@ export function evaluateReceptionAccess(
     )
   );
 
+  const hasCortesiaBookedToday = Boolean(
+    Array.isArray(student.alumnos_clases) &&
+    student.alumnos_clases.some(
+      (ac: any) =>
+        isCortesiaAcRow(ac) &&
+        String(ac?.asignado_en || "").slice(0, 10) === todayMadridISO &&
+        (!options?.resolvedClassId || ac?.clase_id === options.resolvedClassId)
+    )
+  );
+
+  const sinPlan =
+    !hasPreBookedToday &&
+    !hasEnrolledClasses && (
+      !student.plan_activo ||
+      planLower === "" ||
+      planLower.includes("sin plan") ||
+      planLower.includes("ningun") ||
+      planLower.includes("pendiente")
+    );
+
+  // 5. Determine if student is on a bono or regular membership
+  const isRegularOrUnlimited =
+    hasEnrolledClasses ||
+    isExplicitRegularPlan ||
+    (!isExplicitBonoPlan && student.clases_restantes === null);
+
+  const isBono =
+    !isRegularOrUnlimited && (
+      isExplicitBonoPlan ||
+      (student.clases_restantes !== null && student.clases_restantes !== undefined)
+    );
+
+  // 6. Check for expired or exhausted bono (saldo <= 0 without a pre-booked Open Class for today in Europe/Madrid)
   const expStr = String(student.bono_caducidad || student.fecha_caducidad_bono || "").trim().slice(0, 10);
   const isPromoSeptiembre = planLower.includes("septiembre") || planLower.includes("promo sep");
-  const isBonoCaducado = isBono && (
+  const isBonoCaducado = isBono && !hasCortesiaBookedToday && (
     (isPromoSeptiembre && todayMadridISO > "2026-09-30") ||
     (/^\d{4}-\d{2}-\d{2}$/.test(expStr) && expStr < todayMadridISO)
   );
 
   const bonoAgotado = isBono && (
     isBonoCaducado ||
-    ((student.clases_restantes === null || 
-      student.clases_restantes === undefined || 
+    ((student.clases_restantes === null ||
+      student.clases_restantes === undefined ||
       student.clases_restantes <= 0) && !hasPreBookedToday)
   );
 

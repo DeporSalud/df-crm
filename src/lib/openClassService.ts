@@ -57,6 +57,23 @@ export interface OpenClassReserva {
   alumno_dni?: string;
   alumno_plan?: string;
   asistido?: boolean;
+  es_cortesia?: boolean;
+  motivo_cortesia?: string;
+}
+
+export function isCortesiaOpenClassTimestamp(asignadoEn?: string | null): boolean {
+  return Boolean(asignadoEn && /\.777\d*(?:Z|[+-])/i.test(String(asignadoEn)));
+}
+
+export function buildOpenClassSessionTimestamp(
+  sessionDateISO: string,
+  horaInicio?: string | null,
+  isCortesia: boolean = false
+): string {
+  const cleanDate = cleanDateISO(sessionDateISO) || getTodayISO();
+  const cleanHour = String(horaInicio || "19:00").trim().slice(0, 5);
+  const safeHour = /^\d{2}:\d{2}$/.test(cleanHour) ? cleanHour : "19:00";
+  return `${cleanDate}T${safeHour}:00.${isCortesia ? "777" : "000"}Z`;
 }
 
 export interface CalendarDayItem {
@@ -389,7 +406,7 @@ export function getNextUpcomingSessionDate(clase: any, baseDateISO?: string): st
 /**
  * Generates the upcoming weekly sessions for a specific class (e.g. all upcoming Mondays)
  */
-export function getUpcomingSessionsForClass(clase: any, count = 8, startFromISO = "2026-09-14"): CalendarDayItem[] {
+export function getUpcomingSessionsForClass(clase: any, count = 12, startFromISO?: string): CalendarDayItem[] {
   if (typeof clase === "object" && clase !== null) {
     const sched = parseClassSchedule(clase.raw_profesor ?? clase.profesor);
     if (sched.mode === "fecha_unica" && sched.fechaUnica) {
@@ -397,7 +414,13 @@ export function getUpcomingSessionsForClass(clase: any, count = 8, startFromISO 
     }
   }
   const diaSemana = (typeof clase === "string" ? clase : clase?.dia_semana) || "LUNES";
-  const firstDateISO = getNextDateForDay(startFromISO, diaSemana);
+  let effectiveStartISO = startFromISO;
+  if (!effectiveStartISO) {
+    const base = new Date();
+    base.setDate(base.getDate() - 7);
+    effectiveStartISO = `${base.getFullYear()}-${String(base.getMonth() + 1).padStart(2, "0")}-${String(base.getDate()).padStart(2, "0")}`;
+  }
+  const firstDateISO = getNextDateForDay(effectiveStartISO, diaSemana);
   const parts = cleanDateISO(firstDateISO).split("-").map(Number);
   const list: CalendarDayItem[] = [];
   
@@ -511,6 +534,9 @@ export function crearReservaOpenClass(data: {
   alumno_telefono?: string;
   alumno_dni?: string;
   alumno_plan?: string;
+  es_cortesia?: boolean;
+  motivo_cortesia?: string;
+  allowAdminBypass?: boolean;
 }): OpenClassReserva {
   const cleanISO = cleanDateISO(data.calendarDay.dateISO);
   if (!cleanISO) {
@@ -533,16 +559,18 @@ export function crearReservaOpenClass(data: {
 
   const maxCapacity = data.clase.aforo_maximo || 20;
 
-  // Validación de aforo mínimo (4 personas) y corte de 5 horas previas
-  const sessionStatus = getOpenClassSessionStatus(
-    classUUID,
-    cleanISO,
-    data.clase.hora_inicio,
-    maxCapacity
-  );
+  if (!data.allowAdminBypass) {
+    // Validación de aforo mínimo (4 personas) y corte de 5 horas previas
+    const sessionStatus = getOpenClassSessionStatus(
+      classUUID,
+      cleanISO,
+      data.clase.hora_inicio,
+      maxCapacity
+    );
 
-  if (!sessionStatus.puedeReservar) {
-    throw new Error(sessionStatus.motivoBloqueo || "No es posible reservar esta clase (suspendida o aforo completo).");
+    if (!sessionStatus.puedeReservar) {
+      throw new Error(sessionStatus.motivoBloqueo || "No es posible reservar esta clase (suspendida o aforo completo).");
+    }
   }
 
   if (isSesionCompleta(data.clase, cleanISO, maxCapacity)) {
@@ -557,10 +585,12 @@ export function crearReservaOpenClass(data: {
     alumno_email: data.alumno_email,
     alumno_telefono: data.alumno_telefono,
     alumno_dni: data.alumno_dni,
-    alumno_plan: data.alumno_plan,
+    alumno_plan: data.es_cortesia
+      ? (data.motivo_cortesia || "Cortesía / Recuperación (0 €)")
+      : data.alumno_plan,
     clase_id: classUUID,
     nombre_clase: data.clase.nombre_clase,
-    profesor: data.clase.profesor,
+    profesor: getTeacherForClassDate(data.clase, cleanISO),
     sede: normalizeSede(data.clase.sede || "castilla"),
     sala: data.clase.sala || "Sala 1",
     fecha_iso: cleanISO,
@@ -570,7 +600,9 @@ export function crearReservaOpenClass(data: {
     hora_fin: data.clase.hora_fin,
     creado_en: new Date().toISOString(),
     estado: "Confirmada",
-    asistido: false
+    asistido: false,
+    es_cortesia: Boolean(data.es_cortesia),
+    motivo_cortesia: data.motivo_cortesia
   };
 
   const updated = [nueva, ...current];
@@ -769,15 +801,15 @@ export async function deleteAlumnosClasesBySessionDate(
   alumnoId: string,
   claseId: string,
   sessionDateISO: string
-): Promise<{ success: boolean; count: number; error?: any }> {
+): Promise<{ success: boolean; count: number; wasCortesia?: boolean; error?: any }> {
   if (!alumnoId || !claseId || !sessionDateISO) {
-    return { success: false, count: 0, error: "Missing required parameters (alumnoId, claseId, sessionDateISO)" };
+    return { success: false, count: 0, wasCortesia: false, error: "Missing required parameters (alumnoId, claseId, sessionDateISO)" };
   }
 
   const cleanISO = cleanDateISO(sessionDateISO);
   const normClassId = normalizeClaseId(claseId);
   if (!cleanISO || !normClassId) {
-    return { success: false, count: 0, error: "Invalid date or class UUID" };
+    return { success: false, count: 0, wasCortesia: false, error: "Invalid date or class UUID" };
   }
 
   // 1. Calculate the Madrid day boundaries in UTC (CET: UTC+1, CEST: UTC+2)
@@ -789,36 +821,49 @@ export async function deleteAlumnosClasesBySessionDate(
   const minBound = startISO < literalStart ? startISO : literalStart;
   const maxBound = endISO > literalEnd ? endISO : literalEnd;
 
-  // 3. Perform strict scoped deletion
-  const { error, count } = await supabase
+  // 3. Perform strict scoped deletion returning deleted rows so we know if it was a 0€ courtesy slot
+  const { data: deletedRows, error, count } = await supabase
     .from("alumnos_clases")
     .delete({ count: "exact" })
     .eq("alumno_id", alumnoId)
     .eq("clase_id", normClassId)
     .gte("asignado_en", minBound)
-    .lte("asignado_en", maxBound);
+    .lte("asignado_en", maxBound)
+    .select("id, asignado_en");
 
   if (error) {
     console.error(`[deleteAlumnosClasesBySessionDate] Error deleting for student ${alumnoId}:`, error);
-    return { success: false, count: 0, error };
+    return { success: false, count: 0, wasCortesia: false, error };
   }
 
   // 4. Secondary fallback if count is 0: match string prefix if stored without timezone
-  if (count === 0) {
-    const { error: errFallback, count: countFallback } = await supabase
+  if (!count || count === 0) {
+    const { data: fallbackRows, error: errFallback, count: countFallback } = await supabase
       .from("alumnos_clases")
       .delete({ count: "exact" })
       .eq("alumno_id", alumnoId)
       .eq("clase_id", normClassId)
       .gte("asignado_en", `${cleanISO}T00:00:00`)
-      .lte("asignado_en", `${cleanISO}T23:59:59.999Z`);
+      .lte("asignado_en", `${cleanISO}T23:59:59.999Z`)
+      .select("id, asignado_en");
 
     if (!errFallback && countFallback && countFallback > 0) {
-      return { success: true, count: countFallback };
+      const wasCortesiaFallback = Boolean(
+        Array.isArray(fallbackRows) &&
+        fallbackRows.length > 0 &&
+        fallbackRows.every((r: any) => isCortesiaOpenClassTimestamp(r?.asignado_en))
+      );
+      return { success: true, count: countFallback, wasCortesia: wasCortesiaFallback };
     }
   }
 
-  return { success: true, count: count || 0 };
+  const wasCortesia = Boolean(
+    Array.isArray(deletedRows) &&
+    deletedRows.length > 0 &&
+    deletedRows.every((r: any) => isCortesiaOpenClassTimestamp(r?.asignado_en))
+  );
+
+  return { success: true, count: count || 0, wasCortesia };
 }
 
 /**
@@ -874,19 +919,22 @@ export async function suspenderSesionManualmente(
           if (delResult.success && delResult.count > 0) {
             reembolsados.push(r.alumno_nombre || r.alumno_id);
 
-            const { data: st } = await supabase
-              .from("alumnos")
-              .select("id, clases_restantes, plan_activo")
-              .eq("id", r.alumno_id)
-              .maybeSingle();
+            // Solo reembolsar +1 clase si NO era una inscripción gratuita de cortesía/recuperación (0 €)
+            if (!delResult.wasCortesia && !r.es_cortesia) {
+              const { data: st } = await supabase
+                .from("alumnos")
+                .select("id, clases_restantes, plan_activo")
+                .eq("id", r.alumno_id)
+                .maybeSingle();
 
-            if (st && typeof st.clases_restantes === "number") {
-              const planLower = (st.plan_activo || "").toLowerCase();
-              const isUnlimited = planLower.includes("ilimitad");
-              if (!isUnlimited) {
-                await supabase.from("alumnos").update({
-                  clases_restantes: st.clases_restantes + 1
-                }).eq("id", st.id);
+              if (st && typeof st.clases_restantes === "number") {
+                const planLower = (st.plan_activo || "").toLowerCase();
+                const isUnlimited = planLower.includes("ilimitad");
+                if (!isUnlimited) {
+                  await supabase.from("alumnos").update({
+                    clases_restantes: st.clases_restantes + 1
+                  }).eq("id", st.id);
+                }
               }
             }
           }
@@ -1195,6 +1243,8 @@ export async function syncReservasFromSupabase(): Promise<OpenClassReserva[]> {
       const dayCap = calItem.dayName.charAt(0) + calItem.dayName.slice(1).toLowerCase();
       const attendanceKey = `${row.alumno_id}_${normClassId}_${fechaISO}`;
       const isAttended = asistenciasMap.has(attendanceKey);
+      const isCortesia = isCortesiaOpenClassTimestamp(row.asignado_en);
+      const rawPlan = a.plan_activo || "Bono Open Class";
 
       dbMappedReservas.push({
         id: `res_sb_${row.alumno_id}_${normClassId}_${fechaISO}`,
@@ -1203,7 +1253,7 @@ export async function syncReservasFromSupabase(): Promise<OpenClassReserva[]> {
         alumno_email: a.email || "",
         alumno_telefono: a.telefono || "",
         alumno_dni: a.dni || "",
-        alumno_plan: a.plan_activo || "Bono Open Class",
+        alumno_plan: isCortesia ? "Cortesía / Recuperación (0 €)" : rawPlan,
         clase_id: normClassId,
         nombre_clase: c.nombre_clase || "OPEN CLASS",
         profesor: getTeacherForClassDate(c, fechaISO),
@@ -1216,7 +1266,8 @@ export async function syncReservasFromSupabase(): Promise<OpenClassReserva[]> {
         hora_fin: c.hora_fin || "20:00",
         creado_en: row.asignado_en || new Date().toISOString(),
         estado: isAttended ? "Asistida" : "Confirmada",
-        asistido: isAttended
+        asistido: isAttended,
+        es_cortesia: isCortesia
       });
     }
 

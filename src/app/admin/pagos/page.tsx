@@ -337,38 +337,61 @@ export default function PagosYFacturacionPage() {
     }
 
     let importeNum = 45;
-    if (req.bono_precio && typeof req.bono_precio === "string") {
-      const cleaned = req.bono_precio.replace(/[^\d.,]/g, '').replace(',', '.');
-      if (cleaned && !isNaN(parseFloat(cleaned))) {
-        importeNum = parseFloat(cleaned);
+    if (typeof req.bono_precio === "number" && Number.isFinite(req.bono_precio)) {
+      importeNum = Math.max(0, req.bono_precio);
+    } else if (req.bono_precio !== undefined && req.bono_precio !== null && typeof req.bono_precio === "string") {
+      const lowerPrecio = req.bono_precio.toLowerCase();
+      const cleaned = req.bono_precio.replace(/[^\d.,-]/g, "").replace(",", ".");
+      const parsedPrecio = cleaned !== "" ? parseFloat(cleaned) : NaN;
+      if (Number.isFinite(parsedPrecio)) {
+        importeNum = Math.max(0, parsedPrecio);
+      } else if (
+        lowerPrecio.includes("gratis") ||
+        lowerPrecio.includes("cortes") ||
+        lowerPrecio.includes("recupera")
+      ) {
+        importeNum = 0;
       } else {
         const nameLower = (req.bono_nombre || "").toLowerCase();
-        const isTeacher = isTeacherProfile(studentDB) || nameLower.includes("docente") || (req.student_name || "").toLowerCase().includes("docente");
-        if (nameLower.includes("suelta") || nameLower.includes("1 clase")) importeNum = isTeacher ? 13.50 : 15.00;
-        else if (nameLower.includes("formaci") || nameLower.includes("especial")) importeNum = isTeacher ? 31.50 : 35.00;
-        else if (nameLower.includes("4")) importeNum = isTeacher ? 40.50 : 45.00;
-        else if (nameLower.includes("8")) importeNum = isTeacher ? 51.30 : 57.00;
-        else if (nameLower.includes("10")) importeNum = isTeacher ? 71.10 : 79.00;
-        else if (nameLower.includes("ilimitad")) importeNum = isTeacher ? 90.00 : 100.00;
-        else importeNum = isTeacher ? 40.50 : 45.00;
+        if (
+          nameLower.includes("cortes") ||
+          nameLower.includes("recupera") ||
+          nameLower.includes("gratis") ||
+          nameLower.includes("0€") ||
+          nameLower.includes("0 €") ||
+          nameLower.includes("0,00")
+        ) {
+          importeNum = 0;
+        } else {
+          const isTeacher = isTeacherProfile(studentDB) || nameLower.includes("docente") || (req.student_name || "").toLowerCase().includes("docente");
+          if (nameLower.includes("suelta") || nameLower.includes("1 clase")) importeNum = isTeacher ? 13.50 : 15.00;
+          else if (nameLower.includes("formaci") || nameLower.includes("especial")) importeNum = isTeacher ? 31.50 : 35.00;
+          else if (nameLower.includes("4")) importeNum = isTeacher ? 40.50 : 45.00;
+          else if (nameLower.includes("8")) importeNum = isTeacher ? 51.30 : 57.00;
+          else if (nameLower.includes("10")) importeNum = isTeacher ? 71.10 : 79.00;
+          else if (nameLower.includes("ilimitad")) importeNum = isTeacher ? 90.00 : 100.00;
+          else importeNum = isTeacher ? 40.50 : 45.00;
+        }
       }
     }
 
     const isTransfer = (req.metodo_pago || "").toLowerCase().includes("transf");
 
-    registrarNuevoPago({
-      alumno_id: studentDB?.id || req.student_id,
-      alumno_nombre: req.student_name || "Alumno",
-      alumno_dni: studentDB?.dni,
-      alumno_telefono: studentDB?.telefono,
-      concepto: `Bono: ${req.bono_nombre} (${isTransfer ? "Transferencia Bancaria Confirmada" : "Cobrado Mostrador"})`,
-      categoria: "bono",
-      importe: importeNum,
-      metodo_pago: isTransfer ? "Transferencia" : "Efectivo",
-      sede: (studentDB?.sede as SedePago) || "tejar",
-      atendido_por: isTransfer ? "Administración / Conciliación Bancaria" : "Recepción Dance Factory",
-      notas: "Solicitud validada y clases activadas en el sistema"
-    });
+    if (importeNum > 0) {
+      registrarNuevoPago({
+        alumno_id: studentDB?.id || req.student_id,
+        alumno_nombre: req.student_name || "Alumno",
+        alumno_dni: studentDB?.dni,
+        alumno_telefono: studentDB?.telefono,
+        concepto: `Bono: ${req.bono_nombre} (${isTransfer ? "Transferencia Bancaria Confirmada" : "Cobrado Mostrador"})`,
+        categoria: "bono",
+        importe: importeNum,
+        metodo_pago: isTransfer ? "Transferencia" : "Efectivo",
+        sede: (studentDB?.sede as SedePago) || "tejar",
+        atendido_por: isTransfer ? "Administración / Conciliación Bancaria" : "Recepción Dance Factory",
+        notas: "Solicitud validada y clases activadas en el sistema"
+      });
+    }
 
     setPendingRequests(prev => prev.filter(r => r.id !== req.id && r.student_id !== req.student_id));
     publishSyncEvent("df_pending_bonos_updated");

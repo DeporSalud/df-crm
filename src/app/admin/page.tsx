@@ -15,7 +15,7 @@ import { isRegularClassStudent, isTeacherProfile, calculateBonoExpirationDate } 
 import { getEndOfDayMadrid } from "@/lib/timezones";
 import { 
   Calendar, Users, Clock, Sparkles, CheckCircle2, ChevronRight, 
-  CalendarDays, Flame, Building2, Edit3, Camera, UserPlus
+  CalendarDays, Flame, Building2, Edit3, Camera, UserPlus, Gift
 } from "lucide-react";
 import { isOpenClassCuadrante } from "@/lib/classScheduleUtils";
 import {
@@ -162,7 +162,7 @@ export default function AdminDashboardRecepcion() {
   const [clasesTab, setClasesTab] = useState<"regulares" | "openclass">("regulares");
 
   // Open Classes & Calendar State
-  const calendarDays = useMemo(() => getUpcomingCalendarDates(35), []);
+  const calendarDays = useMemo(() => getUpcomingCalendarDates(60), []);
   const [selectedCalendarDay, setSelectedCalendarDay] = useState<CalendarDayItem>(() => calendarDays[0]);
   const [allOpenClasses, setAllOpenClasses] = useState<any[]>(DEFAULT_STUDIO2_OPEN_CLASSES);
 
@@ -171,10 +171,14 @@ export default function AdminDashboardRecepcion() {
     isOpen: boolean;
     clase: any | null;
     calendarDay: CalendarDayItem | null;
+    initialAddMode?: "cortesia" | "bono" | null;
+    allowClassSwitch?: boolean;
   }>({
     isOpen: false,
     clase: null,
-    calendarDay: null
+    calendarDay: null,
+    initialAddMode: null,
+    allowClassSwitch: false
   });
 
   // Revision / tick counter to re-render counts on df_reservas_updated
@@ -804,25 +808,46 @@ export default function AdminDashboardRecepcion() {
 
     // 4. Register payment in central financial book (reconcile existing pending transaction or create new)
     let importeNum = 45;
-    if (req.bono_precio && typeof req.bono_precio === "string") {
-      const cleaned = req.bono_precio.replace(/[^\d.,]/g, '').replace(',', '.');
-      if (cleaned && !isNaN(parseFloat(cleaned))) {
-        importeNum = parseFloat(cleaned);
+    if (typeof req.bono_precio === "number" && Number.isFinite(req.bono_precio)) {
+      importeNum = Math.max(0, req.bono_precio);
+    } else if (req.bono_precio !== undefined && req.bono_precio !== null && typeof req.bono_precio === "string") {
+      const lowerPrecio = req.bono_precio.toLowerCase();
+      const cleaned = req.bono_precio.replace(/[^\d.,-]/g, "").replace(",", ".");
+      const parsedPrecio = cleaned !== "" ? parseFloat(cleaned) : NaN;
+      if (Number.isFinite(parsedPrecio)) {
+        importeNum = Math.max(0, parsedPrecio);
+      } else if (
+        lowerPrecio.includes("gratis") ||
+        lowerPrecio.includes("cortes") ||
+        lowerPrecio.includes("recupera")
+      ) {
+        importeNum = 0;
       } else {
         const nameLower = (req.bono_nombre || "").toLowerCase();
-        const isTeacher = isTeacherProfile(studentDB) || nameLower.includes("docente") || (req.student_name || "").toLowerCase().includes("docente");
-        if (nameLower.includes("suelta") || nameLower.includes("1 clase")) importeNum = isTeacher ? 13.50 : 15.00;
-        else if (nameLower.includes("formaci") || nameLower.includes("especial")) importeNum = isTeacher ? 31.50 : 35.00;
-        else if (nameLower.includes("4")) importeNum = isTeacher ? 40.50 : 45.00;
-        else if (nameLower.includes("8")) importeNum = isTeacher ? 51.30 : 57.00;
-        else if (nameLower.includes("10")) importeNum = isTeacher ? 71.10 : 79.00;
-        else if (nameLower.includes("ilimitad")) importeNum = isTeacher ? 90.00 : 100.00;
-        else importeNum = isTeacher ? 40.50 : 45.00;
+        if (
+          nameLower.includes("cortes") ||
+          nameLower.includes("recupera") ||
+          nameLower.includes("gratis") ||
+          nameLower.includes("0€") ||
+          nameLower.includes("0 €") ||
+          nameLower.includes("0,00")
+        ) {
+          importeNum = 0;
+        } else {
+          const isTeacher = isTeacherProfile(studentDB) || nameLower.includes("docente") || (req.student_name || "").toLowerCase().includes("docente");
+          if (nameLower.includes("suelta") || nameLower.includes("1 clase")) importeNum = isTeacher ? 13.50 : 15.00;
+          else if (nameLower.includes("formaci") || nameLower.includes("especial")) importeNum = isTeacher ? 31.50 : 35.00;
+          else if (nameLower.includes("4")) importeNum = isTeacher ? 40.50 : 45.00;
+          else if (nameLower.includes("8")) importeNum = isTeacher ? 51.30 : 57.00;
+          else if (nameLower.includes("10")) importeNum = isTeacher ? 71.10 : 79.00;
+          else if (nameLower.includes("ilimitad")) importeNum = isTeacher ? 90.00 : 100.00;
+          else importeNum = isTeacher ? 40.50 : 45.00;
+        }
       }
     }
 
     const studentId = studentDB?.id || req.student_id;
-    const reconciled = studentId ? cobrarPagoPendiente(studentId, {
+    const reconciled = studentId && importeNum > 0 ? cobrarPagoPendiente(studentId, {
       metodo_pago: "Efectivo",
       sede: activeSede === "castilla" ? "castilla" : "tejar",
       atendido_por: activeSede === "castilla" ? "Recepción Studio 2" : "Recepción Studio 1",
@@ -830,7 +855,7 @@ export default function AdminDashboardRecepcion() {
       notas: "Activación inmediata en recepción"
     }) : null;
 
-    if (!reconciled) {
+    if (!reconciled && importeNum > 0) {
       registrarNuevoPago({
         alumno_id: studentId,
         alumno_nombre: req.student_name || "Alumno",
@@ -929,8 +954,29 @@ export default function AdminDashboardRecepcion() {
         subtitle="Control de accesos en tiempo real, validación QR/NFC y estado de ocupación" 
       />
 
-      {/* Acceso Rápido de Mostrador: Alta de Nuevo Alumno */}
+      {/* Accesos Rápidos de Mostrador: Inscribir Gratis en Open Class (0 €) + Alta de Nuevo Alumno */}
       <div className="flex flex-wrap items-center justify-end gap-2.5 -mt-2">
+        <button
+          type="button"
+          onClick={() => {
+            const defaultClass =
+              allOpenClasses.find((c: any) => String(c.nombre_clase || "").toUpperCase().includes("ROTAT")) ||
+              allOpenClasses[0] ||
+              DEFAULT_STUDIO2_OPEN_CLASSES[0];
+            setAsistentesModalState({
+              isOpen: true,
+              clase: defaultClass,
+              calendarDay: null,
+              initialAddMode: "cortesia",
+              allowClassSwitch: true
+            });
+          }}
+          className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-bold shadow-lg shadow-emerald-500/20 transition-all active:scale-95 cursor-pointer"
+        >
+          <Gift size={15} />
+          <span>Inscribir Gratis en Open Class (0 €)</span>
+        </button>
+
         <Link
           href="/admin/alumnos?nuevo=1"
           className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-[var(--color-primary)] hover:bg-[var(--color-primary-hover)] text-white text-xs font-bold shadow-lg shadow-[var(--color-primary)]/20 transition-all active:scale-95"
@@ -1548,13 +1594,33 @@ export default function AdminDashboardRecepcion() {
                                 setAsistentesModalState({
                                   isOpen: true,
                                   clase,
-                                  calendarDay: selectedCalendarDay
+                                  calendarDay: selectedCalendarDay,
+                                  initialAddMode: null,
+                                  allowClassSwitch: false
                                 });
                               }}
-                              className="py-1.5 px-2 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-300 border border-cyan-500/30 font-bold text-xs transition-all flex items-center justify-center gap-1 cursor-pointer truncate"
+                              className="py-1.5 px-2 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-300 border border-cyan-500/30 font-bold text-xs transition-all flex items-center justify-center gap-1 cursor-pointer whitespace-nowrap"
                             >
                               <Users size={13} className="shrink-0" />
-                              <span className="truncate">{reservasCount === 0 ? "0 reservas" : `Alumnos (${reservasCount})`}</span>
+                              <span>{reservasCount === 0 ? "0 reservas" : `Alumnos (${reservasCount})`}</span>
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setAsistentesModalState({
+                                  isOpen: true,
+                                  clase,
+                                  calendarDay: selectedCalendarDay,
+                                  initialAddMode: "cortesia",
+                                  allowClassSwitch: false
+                                });
+                              }}
+                              className="py-1.5 px-2 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border border-emerald-500/35 font-bold text-xs transition-all flex items-center justify-center gap-1 cursor-pointer whitespace-nowrap"
+                            >
+                              <Gift size={13} className="shrink-0" />
+                              <span>+ Gratis (0 €)</span>
                             </button>
 
                             <a
@@ -1562,31 +1628,12 @@ export default function AdminDashboardRecepcion() {
                               onClick={(e) => {
                                 e.stopPropagation();
                               }}
-                              className="py-1.5 px-2 rounded-lg bg-[var(--color-bg-card)] hover:bg-[var(--color-primary)]/15 text-[var(--color-primary)] hover:text-white border border-[var(--color-primary)]/30 font-bold text-xs transition-all flex items-center justify-center gap-1 cursor-pointer text-center"
+                              className="py-1.5 px-2 rounded-lg bg-[var(--color-bg-card)] hover:bg-[var(--color-primary)]/15 text-[var(--color-primary)] hover:text-white border border-[var(--color-primary)]/30 font-bold text-xs transition-all flex items-center justify-center gap-1 cursor-pointer text-center whitespace-nowrap"
                               title="Modificar profesor, horario o aforo de esta Open Class"
                             >
                               <Edit3 size={13} className="shrink-0" />
-                              <span>Editar Profe / Hora</span>
+                              <span>Editar Profe</span>
                             </a>
-
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setSelectedClaseId(clase.id);
-                                setStatusMessage({
-                                  type: "success",
-                                  text: `Clase "${clase.nombre_clase}" seleccionada para el lector de accesos QR/NFC.`
-                                });
-                              }}
-                              className={`py-1.5 px-2 rounded-lg text-xs font-bold transition-all flex items-center justify-center gap-1 cursor-pointer ${
-                                isSelected
-                                  ? "bg-emerald-500 text-slate-950 font-black shadow-md shadow-emerald-500/20"
-                                  : "bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700"
-                              }`}
-                            >
-                              {isSelected ? "✓ En Escáner" : "Seleccionar"}
-                            </button>
                           </div>
                         </div>
                       );
@@ -1813,9 +1860,20 @@ export default function AdminDashboardRecepcion() {
       {/* Modal Desglose Nominal de Alumnos y Asistencia por Sesión Open Class (R2) */}
       <OpenClassAsistentesModal
         isOpen={asistentesModalState.isOpen}
-        onClose={() => setAsistentesModalState({ ...asistentesModalState, isOpen: false })}
+        onClose={() =>
+          setAsistentesModalState({
+            isOpen: false,
+            clase: null,
+            calendarDay: null,
+            initialAddMode: null,
+            allowClassSwitch: false
+          })
+        }
         clase={asistentesModalState.clase}
         calendarDay={asistentesModalState.calendarDay}
+        initialAddMode={asistentesModalState.initialAddMode}
+        allowClassSwitch={asistentesModalState.allowClassSwitch}
+        openClassesCatalog={allOpenClasses}
         onReservationChanged={() => {
           setReservasTick(prev => prev + 1);
           fetchData();

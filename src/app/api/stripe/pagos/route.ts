@@ -9,7 +9,11 @@ import {
   isFakeDemoTransaction,
   sortPagosDesc,
 } from "@/lib/pagosService";
-import { parseStudentPagosMeta, parseTeacherMeta } from "@/lib/teacherRegistryService";
+import {
+  parseStudentPagosMeta,
+  parseTeacherMeta,
+  parseStudentBonoMeta,
+} from "@/lib/teacherRegistryService";
 import { isTeacherProfile } from "@/lib/matriculaService";
 
 export const dynamic = "force-dynamic";
@@ -64,13 +68,30 @@ function formatMadridDateParts(isoString: string): {
   return { fecha_corta, hora_corta, periodo_mes };
 }
 
-function isPaidBonoPlan(planRaw?: string | null): boolean {
+function isPaidBonoPlan(planRaw?: string | null, direccionRaw?: string | null): boolean {
   const p = (planRaw || "").trim().toLowerCase();
   if (!p) return false;
   if (p.startsWith("pendiente") || p.startsWith("solicitud") || p.includes("sin plan")) {
     return false;
   }
   if (p === "docente dance factory" || p === "docente (10% dto)" || p.startsWith("clases regulares")) {
+    return false;
+  }
+  if (
+    p.includes("cortes") ||
+    p.includes("recupera") ||
+    p.includes("gratis") ||
+    p.includes("gratuita") ||
+    p.includes("invitaci") ||
+    p.includes("0€") ||
+    p.includes("0 €") ||
+    p.includes("0,00") ||
+    p.includes("0.00")
+  ) {
+    return false;
+  }
+  const bonoMeta = parseStudentBonoMeta(direccionRaw);
+  if (bonoMeta && (bonoMeta.es_cortesia || Number(bonoMeta.ultimo_importe) === 0)) {
     return false;
   }
   return (
@@ -262,16 +283,22 @@ export async function GET() {
     const knownReferenceTxs = [...cloudPagos, ...stripePagos];
     const reconciledPagos: PagoTransaccion[] = [];
 
+    const legacyAutoReconcileCutoffMs = new Date("2026-11-20T00:00:00Z").getTime();
+
     for (const s of alumnos) {
       const emailClean = String(s.email || "").trim().toLowerCase();
       const nameNorm = normalizeText(s.nombre_completo);
       if (EXCLUDED_TEST_EMAILS.has(emailClean)) continue;
       if (nameNorm.includes("alumno test") || nameNorm === "fran sarciat") continue;
-      if (!isPaidBonoPlan(s.plan_activo)) continue;
+      if (!isPaidBonoPlan(s.plan_activo, s.direccion)) continue;
       if (!s.creado_en) continue;
 
       const createdMs = new Date(s.creado_en).getTime();
       if (isNaN(createdMs)) continue;
+
+      // Post-2026-11-20 all paid bonos (Redsys TPV, Stripe, Mostrador) persist explicit receipts in DF_PAGOS.
+      // Never fabricate synthetic 45€/57€ `bono_cloud_` charges when reception adjusts/recharges classes at 0€ or extends expiration!
+      if (createdMs >= legacyAutoReconcileCutoffMs) continue;
 
       const dateTag = String(s.creado_en).slice(0, 10).replace(/-/g, "");
       const deterministicId = `bono_cloud_${s.id}_${dateTag}`;
@@ -286,9 +313,7 @@ export async function GET() {
         if (tx.categoria !== "bono" && tx.categoria !== "clase_suelta" && tx.categoria !== "mensualidad") {
           return false;
         }
-        const txMs = tx.fecha_hora ? new Date(tx.fecha_hora).getTime() : 0;
-        if (!txMs || isNaN(txMs)) return false;
-        return Math.abs(txMs - createdMs) <= 7 * 24 * 60 * 60 * 1000;
+        return true;
       });
 
       if (hasMatchingReceipt) continue;
