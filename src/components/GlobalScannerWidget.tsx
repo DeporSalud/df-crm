@@ -457,7 +457,7 @@ export default function GlobalScannerWidget() {
 
       // Disparar evento para que páginas abiertas se enteren
       if (typeof window !== "undefined") {
-        window.dispatchEvent(new CustomEvent("df_checkin_success", { detail: { ...student, resolvedClass: resolved } }));
+        window.dispatchEvent(new CustomEvent("df_checkin_success", { detail: { ...student, resolvedClass: resolved, reconcileResult: reconcileRes } }));
       }
 
       const successEvt: ScanEntranceEvent = {

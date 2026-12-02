@@ -281,7 +281,7 @@ export default function RecepcionScanWidget({
     // 8. Disparar evento global de checkin
     if (typeof window !== 'undefined') {
       window.dispatchEvent(new CustomEvent('df_checkin_success', {
-        detail: { alumno, resolved }
+        detail: { ...alumno, alumno, resolved, resolvedClass: resolved, reconcileResult: reconcileRes }
       }));
     }
 

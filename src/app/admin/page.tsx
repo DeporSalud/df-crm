@@ -429,20 +429,17 @@ export default function AdminDashboardRecepcion() {
         setFlashState('success');
         setTimeout(() => setFlashState(null), 1500);
 
-        const planLower = (detail.plan_activo || "").toLowerCase();
-        const isRegularOrUnlimited = 
-          planLower.includes("regular") || 
-          planLower.includes("mensual") || 
-          planLower.includes("ilimitad") || 
-          detail.clases_restantes === null;
-        const remainingTextStr = isRegularOrUnlimited 
-          ? 'Mensualidad Regular' 
-          : `Bono (${detail.clases_restantes ?? 0} clases de saldo)`;
-        const classDetailStr = detail.resolvedClass?.claseNombre ? ` • ${detail.resolvedClass.claseNombre}` : '';
+        const resolvedClass = detail.resolvedClass || detail.resolved;
+        const planSummary = getCheckInPlanSummary(detail, resolvedClass, detail.reconcileResult);
+        const remainingTextStr = planSummary.saldoInfo;
+        const classDetailStr = resolvedClass?.claseNombre ? ` • ${resolvedClass.claseNombre}` : '';
+        const timingNotice = resolvedClass?.timingMessage ? ` • ${resolvedClass.timingMessage}` : '';
 
         setStatusMessage({ 
           type: 'success', 
-          text: `✅ Entrada validada para ${detail.nombre_completo}. (${remainingTextStr}${classDetailStr})` 
+          text: isTeacherProfile(detail)
+            ? `✅ Entrada validada para docente: ${detail.nombre_completo} (Acceso Profesor/a a Salas & Torno)`
+            : `✅ Entrada validada para ${detail.nombre_completo}. (${remainingTextStr}${classDetailStr}${timingNotice})` 
         });
         if (detail.autoRepaired) {
           setAccessDeniedState((prev) => (prev.isOpen ? { ...prev, isOpen: false } : prev));
@@ -640,7 +637,7 @@ export default function AdminDashboardRecepcion() {
         : `✅ Entrada validada para ${student.nombre_completo}. (${remainingTextStr}${classDetailStr}${sedeNotice}${timingNotice})` 
     });
 
-    publishSyncEvent("df_checkin_success", { ...student, resolvedClass: resolved });
+    publishSyncEvent("df_checkin_success", { ...student, resolvedClass: resolved, reconcileResult: reconcileRes });
 
     // Reset fields & refetch
     setManualSearch("");
