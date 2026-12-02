@@ -2,8 +2,198 @@
  * Access Control Service for Dance Factory CRM.
  * Evaluates student access eligibility and blocks inactive, unpaid ("cuota impagada"),
  * unassigned plan, or exhausted balance students immediately.
+ * Prioritizes active regular class enrollments over old/exhausted bonos.
+ * Self-contained (zero relative imports) for direct Node ESM test execution.
  * Compliant with Milestone 2 Requirement R1.1.
  */
+
+export const OPEN_CLASS_CANONICAL_IDS_SET = new Set<string>([
+  "71b12578-d254-4354-bb1c-e0ebfd0178aa",
+  "1ee1eefb-7f1a-4423-ac6a-04030c5c0282",
+  "85165dff-e126-4d32-90d4-2212c2fbb244",
+  "1d7df61b-a65e-4f35-82b2-3d34242abb87",
+  "6a374f52-f6d8-447c-be48-e8fe3eca8faf",
+  "39807014-ee30-4112-99cf-6b361c820834",
+  "oc_lunes_1",
+  "oc_lunes_2",
+  "oc_martes_1",
+  "oc_miercoles_1",
+  "oc_miercoles_2",
+  "oc_jueves_1",
+]);
+
+export function isCortesiaAcRow(ac: any): boolean {
+  return Boolean(ac?.asignado_en && /\.777\d*(?:Z|[+-])/i.test(String(ac.asignado_en)));
+}
+
+export function isOpenClassCuadranteLike(clase?: any): boolean {
+  if (!clase || typeof clase !== "object") return false;
+  const rawProf = String(clase.raw_profesor ?? clase.profesor ?? "");
+  const markerIdx = rawProf.indexOf("||DF_FECHAS:");
+  if (markerIdx !== -1) {
+    try {
+      const parsed = JSON.parse(rawProf.slice(markerIdx + "||DF_FECHAS:".length).trim());
+      if (typeof parsed?.oc === "boolean") {
+        return parsed.oc;
+      }
+    } catch {}
+  }
+  const idClean = String(clase.id || "").trim();
+  if (idClean && (OPEN_CLASS_CANONICAL_IDS_SET.has(idClean) || OPEN_CLASS_CANONICAL_IDS_SET.has(idClean.toLowerCase()))) {
+    return true;
+  }
+  const tipoUpper = String(clase.tipo_clase || "").toUpperCase().trim();
+  if (tipoUpper.includes("OPEN")) return true;
+  const nameUpper = String(clase.nombre_clase || "").toUpperCase();
+  return nameUpper.includes("OPEN") || nameUpper.includes("FORMACI") || nameUpper.includes("ROTAT");
+}
+
+export function isOpenClassEnrollmentRow(ac: any): boolean {
+  if (!ac) return false;
+  if (isCortesiaAcRow(ac)) return true;
+  if (typeof ac === "object" && ac.clases_cuadrante) {
+    return isOpenClassCuadranteLike(ac.clases_cuadrante);
+  }
+  const classId = String(typeof ac === "string" ? ac : (ac.clase_id || ac.id || "")).trim();
+  if (classId && (OPEN_CLASS_CANONICAL_IDS_SET.has(classId) || OPEN_CLASS_CANONICAL_IDS_SET.has(classId.toLowerCase()))) {
+    return true;
+  }
+  if (typeof ac === "object" && (ac.nombre_clase || ac.tipo_clase || ac.profesor)) {
+    return isOpenClassCuadranteLike(ac);
+  }
+  return false;
+}
+
+/**
+ * Determines whether a student has an active regular-class membership/enrollment.
+ * Real regular enrollments in `alumnos_clases` ALWAYS take precedence even if
+ * `plan_activo` was overwritten by an Open Class / Bono purchase or has 0 remaining bono classes.
+ */
+export function hasActiveRegularEnrollment(student: any): boolean {
+  if (!student) return false;
+
+  if (
+    student.es_alumno_regular === true ||
+    student.es_regular === true ||
+    student.tiene_clases_regulares === true
+  ) {
+    return true;
+  }
+
+  // 1. Concrete regular classes assigned in alumnos_clases (excluding Open Classes and 0€ courtesy slots)
+  if (Array.isArray(student.alumnos_clases) && student.alumnos_clases.length > 0) {
+    const hasRegularRow = student.alumnos_clases.some((ac: any) => !isOpenClassEnrollmentRow(ac));
+    if (hasRegularRow) return true;
+  }
+
+  // 2. Fallback: explicit class IDs array attached to student
+  if (Array.isArray(student.alumnos_clases_ids) && student.alumnos_clases_ids.length > 0) {
+    const hasRegularId = student.alumnos_clases_ids.some((id: any) => {
+      const clean = String(id || "").trim();
+      return Boolean(clean) && !OPEN_CLASS_CANONICAL_IDS_SET.has(clean) && !OPEN_CLASS_CANONICAL_IDS_SET.has(clean.toLowerCase());
+    });
+    if (hasRegularId) return true;
+  }
+
+  // 3. Explicit regular/monthly/unlimited plan label
+  const planLower = (student.plan_activo || "").toLowerCase().trim();
+  if (
+    planLower.includes("regular") ||
+    planLower.includes("mensual") ||
+    planLower.includes("ilimitad") ||
+    planLower.includes("cuota")
+  ) {
+    return true;
+  }
+
+  // 4. Fallback: non-open-class entries in student.clases
+  if (Array.isArray(student.clases) && student.clases.length > 0) {
+    if (student.clases.some((c: any) => !isOpenClassEnrollmentRow(c))) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Computes clean, non-polluted display labels for reception check-in notifications.
+ * Guarantees an exhausted (0-class) historical bono NEVER pollutes an active regular student's status.
+ */
+export function getCheckInPlanSummary(
+  student: any,
+  resolved?: { isOpenClass?: boolean; isRegular?: boolean } | null,
+  reconcileResult?: { deducted?: boolean; newBalance?: number | null } | null
+): { saldoInfo: string; displayPlan: string; isRegular: boolean } {
+  if (isTeacherProfile(student)) {
+    return {
+      saldoInfo: "Docente Oficial Dance Factory",
+      displayPlan: student?.plan_activo || "Docente Dance Factory",
+      isRegular: true,
+    };
+  }
+
+  const planRaw = String(student?.plan_activo || "").trim();
+  const planLower = planRaw.toLowerCase();
+  const isRegular =
+    hasActiveRegularEnrollment(student) ||
+    (!planLower.includes("bono") &&
+      !planLower.includes("suelta") &&
+      !planLower.includes("promo") &&
+      student?.clases_restantes === null);
+
+  if (isRegular) {
+    const displayPlan =
+      planLower.includes("regular") || planLower.includes("mensual") || planLower.includes("ilimitad")
+        ? planRaw
+        : "Clases Regulares";
+    const balanceNum =
+      typeof reconcileResult?.newBalance === "number"
+        ? reconcileResult.newBalance
+        : typeof student?.clases_restantes === "number"
+        ? student.clases_restantes
+        : null;
+
+    if (resolved?.isOpenClass) {
+      if (reconcileResult?.deducted && balanceNum !== null) {
+        return {
+          saldoInfo: `Cuota Regular • Open Class (-1 bono, quedan ${balanceNum})`,
+          displayPlan,
+          isRegular: true,
+        };
+      }
+      if (balanceNum !== null && balanceNum > 0) {
+        return {
+          saldoInfo: `Cuota Regular • Open Class (Bono: ${balanceNum} clases)`,
+          displayPlan,
+          isRegular: true,
+        };
+      }
+      return {
+        saldoInfo: "Cuota Regular • Open Class",
+        displayPlan,
+        isRegular: true,
+      };
+    }
+
+    return {
+      saldoInfo: "Cuota Regular Mensual",
+      displayPlan,
+      isRegular: true,
+    };
+  }
+
+  const remaining =
+    typeof reconcileResult?.newBalance === "number"
+      ? reconcileResult.newBalance
+      : (student?.clases_restantes ?? 0);
+
+  return {
+    saldoInfo: `Bono (${remaining} clases de saldo)`,
+    displayPlan: planRaw || "Bono Open Class",
+    isRegular: false,
+  };
+}
 
 export function isTeacherProfile(student?: any, emailOrId?: string, userRole?: string): boolean {
   if (!student && !emailOrId && !userRole) return false;
@@ -174,10 +364,12 @@ export function evaluateReceptionAccess(
     };
   }
 
-  // 4. Normalize and check plan status
+  // 4. Normalize and check plan status (active regular enrollment ALWAYS takes precedence over old/exhausted bonos)
   const planLower = (student.plan_activo || "").toLowerCase().trim();
   const isExplicitRegularPlan = Boolean(
     student.es_alumno_regular === true ||
+    student.es_regular === true ||
+    student.tiene_clases_regulares === true ||
     planLower.includes("regular") ||
     planLower.includes("mensual") ||
     planLower.includes("ilimitad") ||
@@ -190,7 +382,8 @@ export function evaluateReceptionAccess(
       planLower.includes("pack") ||
       planLower.includes("promo") ||
       planLower.includes("cortes") ||
-      planLower.includes("recupera"));
+      planLower.includes("recupera") ||
+      planLower.includes("open class"));
 
   const todayMadridISO = new Intl.DateTimeFormat("en-CA", {
     timeZone: "Europe/Madrid",
@@ -199,19 +392,8 @@ export function evaluateReceptionAccess(
     day: "2-digit"
   }).format(new Date());
 
-  const isCortesiaAcRow = (ac: any): boolean =>
-    Boolean(ac?.asignado_en && /\.777\d*(?:Z|[+-])/i.test(String(ac.asignado_en)));
-
-  const hasRegularEnrolledClasses = Boolean(
-    Array.isArray(student.alumnos_clases) &&
-    student.alumnos_clases.some((ac: any) => !isCortesiaAcRow(ac))
-  );
-
-  const hasEnrolledClasses = Boolean(
-    student.es_alumno_regular === true ||
-    (!isExplicitBonoPlan && hasRegularEnrolledClasses) ||
-    (!isExplicitBonoPlan && Array.isArray(student.clases) && student.clases.length > 0)
-  );
+  // Concrete regular classes in alumnos_clases ALWAYS win over an overwritten bono plan_activo or 0-balance bono
+  const hasEnrolledClasses = hasActiveRegularEnrollment(student);
 
   const hasPreBookedToday = Boolean(
     Array.isArray(student.alumnos_clases) &&
@@ -242,7 +424,7 @@ export function evaluateReceptionAccess(
       planLower.includes("pendiente")
     );
 
-  // 5. Determine if student is on a bono or regular membership
+  // 5. Determine if student is on a regular membership (priority #1) or pure bono
   const isRegularOrUnlimited =
     hasEnrolledClasses ||
     isExplicitRegularPlan ||
@@ -254,7 +436,7 @@ export function evaluateReceptionAccess(
       (student.clases_restantes !== null && student.clases_restantes !== undefined)
     );
 
-  // 6. Check for expired or exhausted bono (saldo <= 0 without a pre-booked Open Class for today in Europe/Madrid)
+  // 6. Check for expired or exhausted bono (ONLY for pure bono students without regular enrollment)
   const expStr = String(student.bono_caducidad || student.fecha_caducidad_bono || "").trim().slice(0, 10);
   const isPromoSeptiembre = planLower.includes("septiembre") || planLower.includes("promo sep");
   const isBonoCaducado = isBono && !hasCortesiaBookedToday && (
@@ -262,11 +444,17 @@ export function evaluateReceptionAccess(
     (/^\d{4}-\d{2}-\d{2}$/.test(expStr) && expStr < todayMadridISO)
   );
 
+  const parsedRemaining =
+    student.clases_restantes === null ||
+    student.clases_restantes === undefined ||
+    student.clases_restantes === ""
+      ? NaN
+      : Number(student.clases_restantes);
+  const hasExhaustedBalance = !Number.isFinite(parsedRemaining) || parsedRemaining <= 0;
+
   const bonoAgotado = isBono && (
     isBonoCaducado ||
-    ((student.clases_restantes === null ||
-      student.clases_restantes === undefined ||
-      student.clases_restantes <= 0) && !hasPreBookedToday)
+    (hasExhaustedBalance && !hasPreBookedToday)
   );
 
   if (sinPlan) {

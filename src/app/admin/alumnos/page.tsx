@@ -20,7 +20,7 @@ import {
 import { exportAlumnosCSV, parseAlumnosCSV } from "@/lib/csvUtils";
 import { openGlobalCobro } from "@/components/GlobalCobroModal";
 import { getPagosByAlumno } from "@/lib/pagosService";
-import { syncReservasFromSupabase } from "@/lib/openClassService";
+import { syncReservasFromSupabase, hasActiveRegularEnrollment } from "@/lib/openClassService";
 import { extractCleanAddress, buildStudentDireccionWithMatricula } from "@/lib/teacherRegistryService";
 import { isPilatesProfile } from "@/lib/pilatesService";
 import { getTeacherForClassDate, isOpenClassCuadrante } from "@/lib/classScheduleUtils";
@@ -287,8 +287,11 @@ export default function AlumnosPage() {
   const fetchData = async () => {
     setIsLoading(true);
     
-    // Fetch students (strictly Escuela de Baile at SQL level so PostgREST 1000-row limit never truncates)
-    let queryStudents = supabase.from("alumnos").select("*").neq("sede", "pilates");
+    // Fetch students (strictly Escuela de Baile at SQL level, joining alumnos_clases for hybrid regular+bono status)
+    let queryStudents = supabase
+      .from("alumnos")
+      .select("*, alumnos_clases(clase_id, asignado_en, clases_cuadrante(id, nombre_clase, profesor))")
+      .neq("sede", "pilates");
     if (activeSede !== "consolidado") {
       if (activeSede === "tejar") {
         queryStudents = queryStudents.in("sede", ["tejar", "studio", "mostoles"]);
@@ -1183,8 +1186,9 @@ export default function AlumnosPage() {
               ) : filteredStudents.length > 0 ? (
                 filteredStudents.map((student) => {
                   const plan = (student.plan_activo || "").toLowerCase();
-                  const isSinPlan = plan.includes("sin plan") || plan.includes("pendiente");
-                  const isRegular = !isSinPlan && !isBonoOrPackPlan(student.plan_activo, student.clases_restantes) && (plan.includes("regular") || student.plan_activo === "Clases Regulares" || student.clases_restantes === null);
+                  const isSinPlan = !hasActiveRegularEnrollment(student) && (plan.includes("sin plan") || plan.includes("pendiente"));
+                  const isRegular = hasActiveRegularEnrollment(student) || (!isSinPlan && !isBonoOrPackPlan(student.plan_activo, student.clases_restantes) && (plan.includes("regular") || student.plan_activo === "Clases Regulares" || student.clases_restantes === null));
+                  const hasActiveBonoAddon = isRegular && typeof student.clases_restantes === "number" && student.clases_restantes > 0;
                   const isPole = isPoleDanceProfile(student);
                   const feeInfo = getStudentFee(student);
 
@@ -1251,9 +1255,16 @@ export default function AlumnosPage() {
                             0 clases
                           </span>
                         ) : isRegular ? (
-                          <span className="text-[var(--color-primary)] font-semibold text-xs bg-[var(--color-primary)]/10 px-2 py-0.5 rounded-full border border-[var(--color-primary)]/20">
-                            Mensualidad
-                          </span>
+                          <div className="flex flex-col items-start gap-1">
+                            <span className="text-[var(--color-primary)] font-semibold text-xs bg-[var(--color-primary)]/10 px-2 py-0.5 rounded-full border border-[var(--color-primary)]/20">
+                              Mensualidad
+                            </span>
+                            {hasActiveBonoAddon && (
+                              <span className="text-[10px] font-semibold text-emerald-400 bg-emerald-500/10 px-2 py-0.5 rounded-full border border-emerald-500/20">
+                                +{student.clases_restantes} {student.clases_restantes === 1 ? "clase bono" : "clases bono"}
+                              </span>
+                            )}
+                          </div>
                         ) : (
                           <div>
                             <span className={`font-semibold text-xs ${student.clases_restantes === 0 ? 'text-[var(--color-danger)]' : 'text-[var(--color-text-title)]'}`}>

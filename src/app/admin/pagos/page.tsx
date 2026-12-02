@@ -231,8 +231,11 @@ export default function PagosYFacturacionPage() {
       setPendingRequests([]);
     }
 
-    // Fetch Students (strictly Escuela de Baile at SQL level)
-    let queryStudents = supabase.from("alumnos").select("*").neq("sede", "pilates");
+    // Fetch Students (strictly Escuela de Baile at SQL level, including enrolled classes for hybrid regular+bono fidelity)
+    let queryStudents = supabase
+      .from("alumnos")
+      .select("*, alumnos_clases(clase_id, asignado_en, clases_cuadrante(id, nombre_clase, profesor))")
+      .neq("sede", "pilates");
     if (activeSede !== "consolidado") {
       if (activeSede === "tejar") {
         queryStudents = queryStudents.in("sede", ["tejar", "studio", "mostoles"]);
@@ -278,11 +281,19 @@ export default function PagosYFacturacionPage() {
 
     let studentDB = null;
     if (req.student_id) {
-      const { data } = await supabase.from("alumnos").select("*").eq("id", req.student_id).single();
+      const { data } = await supabase
+        .from("alumnos")
+        .select("*, alumnos_clases(clase_id, asignado_en, clases_cuadrante(id, nombre_clase, profesor))")
+        .eq("id", req.student_id)
+        .single();
       studentDB = data;
     }
     if (!studentDB && req.student_email) {
-      const { data } = await supabase.from("alumnos").select("*").eq("email", req.student_email).single();
+      const { data } = await supabase
+        .from("alumnos")
+        .select("*, alumnos_clases(clase_id, asignado_en, clases_cuadrante(id, nombre_clase, profesor))")
+        .eq("email", req.student_email)
+        .single();
       studentDB = data;
     }
 
@@ -302,15 +313,17 @@ export default function PagosYFacturacionPage() {
 
       const cleanPlan = (req.bono_nombre || "").replace(/\s*\(\+[0-9,.]+\s*€?\s*Matr[ií]cula\)/gi, "").trim();
       const isTeacher = isTeacherProfile(studentDB) || (req.bono_nombre || "").toLowerCase().includes("docente") || (req.student_name || "").toLowerCase().includes("docente");
-      const isFirstPurchase = !isTeacher && !isRegularClassStudent(studentDB) && (
+      const isRegularHybrid = isRegularClassStudent(studentDB);
+      const isFirstPurchase = !isTeacher && !isRegularHybrid && (
         req.bono_nombre?.includes("Matrícula") || 
         req.bono_nombre?.includes("Matricula") || 
         req.is_first_bono || 
         !isMatriculaValidForCurrentSeason(studentDB)
       );
 
+      const targetPlanActivo = isRegularHybrid ? "Clases Regulares" : (cleanPlan || req.bono_nombre);
       const updateData: Record<string, any> = {
-        plan_activo: cleanPlan || req.bono_nombre,
+        plan_activo: targetPlanActivo,
         clases_restantes: clasesToAdd >= 999 ? 999 : currentClasses + clasesToAdd,
         creado_en: new Date().toISOString()
       };
@@ -324,7 +337,7 @@ export default function PagosYFacturacionPage() {
       if (updateErr && (updateErr.code === "42703" || updateErr.message?.includes("column"))) {
         console.warn("[Pagos] Supabase table doesn't have matricula columns yet, falling back:", updateErr.message);
         const { error: fallbackErr } = await supabase.from("alumnos").update({
-          plan_activo: cleanPlan || req.bono_nombre,
+          plan_activo: targetPlanActivo,
           clases_restantes: clasesToAdd >= 999 ? 999 : currentClasses + clasesToAdd,
           creado_en: new Date().toISOString()
         }).eq("id", studentDB.id);
@@ -521,8 +534,9 @@ export default function PagosYFacturacionPage() {
   const arqueoTejar = arqueoObj.tejar;
   const arqueoCastilla = arqueoObj.castilla;
 
-  // Remesas Data
+  // Remesas Data (includes regular students even if they also hold an Open Class / Bono balance)
   const regularStudents = students.filter(s => {
+    if (isRegularClassStudent(s)) return true;
     const plan = (s.plan_activo || "").toLowerCase();
     if (plan.includes("sin plan") || plan.includes("pendiente")) return false;
     return plan.includes("regular") || s.plan_activo === "Clases Regulares" || (s.clases_restantes === null && !plan.includes("bono"));

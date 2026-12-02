@@ -43,7 +43,7 @@ import {
 import AccessDeniedOverlay from "@/components/AccessDeniedOverlay";
 import WebcamScannerModal from "@/components/WebcamScannerModal";
 import { HardwareScannerDebouncer } from "@/lib/scannerDebounce";
-import { evaluateReceptionAccess, dispatchAccessDenied } from "@/lib/accessControlService";
+import { evaluateReceptionAccess, dispatchAccessDenied, hasActiveRegularEnrollment, getCheckInPlanSummary } from "@/lib/accessControlService";
 import { playSawtoothAlarm, playSuccessChime } from "@/lib/soundUtils";
 import {
   isPilatesProfile,
@@ -507,7 +507,7 @@ export default function AdminDashboardRecepcion() {
       
       let query = supabase
         .from("alumnos")
-        .select("*, alumnos_clases(clase_id, asignado_en, clases_cuadrante(id, nombre_clase, dia_semana, hora_inicio, sede))")
+        .select("*, alumnos_clases(clase_id, asignado_en, clases_cuadrante(id, nombre_clase, profesor, dia_semana, hora_inicio, hora_fin, sede))")
         .neq("sede", "pilates")
         .or(`nombre_completo.ilike.%${manualSearch}%,dni.ilike.%${manualSearch}%`)
         .limit(5);
@@ -576,14 +576,6 @@ export default function AdminDashboardRecepcion() {
 
     const resolved = await resolveClassForCheckIn(student, activeSede, selectedClaseId);
 
-    const planLower = (student.plan_activo || "").toLowerCase().trim();
-    const isRegularOrUnlimited = 
-      planLower.includes("regular") || 
-      planLower.includes("mensual") || 
-      planLower.includes("ilimitad") || 
-      planLower.includes("cuota") ||
-      student.clases_restantes === null;
-
     // 1. Register asistencia
     const { error: assistError } = await supabase
       .from("asistencias")
@@ -597,8 +589,11 @@ export default function AdminDashboardRecepcion() {
       return;
     }
 
-    // 2. Conciliar consumo de bono (descuenta 1 clase si acude sin reserva previa de hoy; evita doble descuento si ya reservó)
-    await reconcileBonoConsumptionOnCheckIn(student, resolved.claseId, resolved.horaInicio);
+    // 2. Conciliar consumo de bono (nunca descuenta en clase regular; solo Open Class sin reserva previa)
+    const reconcileRes = await reconcileBonoConsumptionOnCheckIn(student, resolved.claseId, resolved.horaInicio, {
+      isOpenClass: resolved.isOpenClass,
+      isRegularClass: resolved.isRegular,
+    });
 
     // 3. Si la clase resuelta es una Open Class de hoy, sincronizar asistencia en la reserva
     if (resolved.isOpenClass && resolved.claseId) {
@@ -613,11 +608,8 @@ export default function AdminDashboardRecepcion() {
     setTimeout(() => setFlashState(null), 1500);
 
     const isTeacher = isTeacherProfile(student);
-    const remainingTextStr = isTeacher
-      ? 'Docente Oficial Dance Factory'
-      : isRegularOrUnlimited 
-      ? 'Mensualidad Regular' 
-      : `Bono (${student.clases_restantes ?? 0} clases de saldo)`;
+    const planSummary = getCheckInPlanSummary(student, resolved, reconcileRes);
+    const remainingTextStr = planSummary.saldoInfo;
     const classDetailStr = resolved.claseNombre ? ` • ${resolved.claseNombre}` : '';
 
     const sedeDisplay = resolved.sede 
@@ -763,14 +755,22 @@ export default function AdminDashboardRecepcion() {
     else if (req.bono_nombre.toLowerCase().includes("suelta")) clasesToAdd = 1;
     else if (req.bono_nombre.toLowerCase().includes("formaci") || req.bono_nombre.toLowerCase().includes("especial")) clasesToAdd = 1;
 
-    // 1. Fetch student DB record
+    // 1. Fetch student DB record (including enrolled classes to preserve regular plan if hybrid)
     let studentDB = null;
     if (req.student_id) {
-      const { data } = await supabase.from("alumnos").select("*").eq("id", req.student_id).single();
+      const { data } = await supabase
+        .from("alumnos")
+        .select("*, alumnos_clases(clase_id, asignado_en, clases_cuadrante(id, nombre_clase, profesor))")
+        .eq("id", req.student_id)
+        .single();
       studentDB = data;
     }
     if (!studentDB && req.student_email) {
-      const { data } = await supabase.from("alumnos").select("*").eq("email", req.student_email).single();
+      const { data } = await supabase
+        .from("alumnos")
+        .select("*, alumnos_clases(clase_id, asignado_en, clases_cuadrante(id, nombre_clase, profesor))")
+        .eq("email", req.student_email)
+        .single();
       studentDB = data;
     }
 
@@ -789,9 +789,10 @@ export default function AdminDashboardRecepcion() {
       const currentClasses = isExpired ? 0 : Math.max(0, rawCurrentClasses);
 
       const cleanPlan = (req.bono_nombre || "").replace(/\s*\(\+[0-9,.]+\s*€?\s*Matr[ií]cula\)/gi, "").trim();
+      const isRegularHybrid = hasActiveRegularEnrollment(studentDB);
 
       const updateData: Record<string, any> = {
-        plan_activo: cleanPlan || req.bono_nombre,
+        plan_activo: isRegularHybrid ? "Clases Regulares" : (cleanPlan || req.bono_nombre),
         clases_restantes: clasesToAdd >= 999 ? 999 : currentClasses + clasesToAdd,
         creado_en: new Date().toISOString()
       };

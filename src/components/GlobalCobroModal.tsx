@@ -213,18 +213,19 @@ export default function GlobalCobroModal() {
       if (addClasses > 0) {
         const { data: freshStudent } = await supabase
           .from("alumnos")
-          .select("*")
+          .select("*, alumnos_clases(clase_id, asignado_en, clases_cuadrante(id, nombre_clase, profesor))")
           .eq("id", selectedStudent.id)
           .maybeSingle();
 
         const baseStudent = freshStudent || selectedStudent;
+        const isRegularFresh = isRegular || isRegularClassStudent(baseStudent);
         const rawCur = typeof baseStudent?.clases_restantes === "number" ? baseStudent.clases_restantes : 0;
         const rawExp = calculateBonoExpirationDate(baseStudent);
         const isCurrentExpired = Boolean(rawExp && Date.now() > getEndOfDayMadrid(rawExp).getTime());
         const validPreviousClasses = isCurrentExpired ? 0 : Math.max(0, rawCur);
 
         updatePayload.clases_restantes = addClasses >= 999 ? 999 : validPreviousClasses + addClasses;
-        if (!isRegular) {
+        if (!isRegularFresh) {
           updatePayload.plan_activo = numericImporte === 0 && !lower.includes("cortes") && !lower.includes("recupera")
             ? `${formConcepto.trim()} (0 €)`
             : formConcepto.trim();

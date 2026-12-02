@@ -8,7 +8,12 @@ import {
   isClassActiveOnDate,
   getTeacherForClassDate,
   isOpenClassCuadrante,
+  OPEN_CLASS_CANONICAL_IDS,
 } from "@/lib/classScheduleUtils";
+import {
+  hasActiveRegularEnrollment,
+  getCheckInPlanSummary,
+} from "./accessControlService";
 import {
   normalizeEmail,
   normalizePhoneDigits,
@@ -1393,6 +1398,9 @@ export function resolveClassTiming(
  * - DNI / NIE (ej. "54243763B")
  * - Email
  */
+const STUDENT_WITH_CLASSES_SELECT =
+  "*, alumnos_clases(id, clase_id, asignado_en, clases_cuadrante(id, nombre_clase, profesor, dia_semana, hora_inicio, hora_fin, sede))";
+
 async function resolveActiveSiblingStudent(foundStudent: any): Promise<any> {
   if (!foundStudent) return null;
 
@@ -1438,7 +1446,7 @@ async function resolveActiveSiblingStudent(foundStudent: any): Promise<any> {
   try {
     const { data: candidates } = await supabase
       .from("alumnos")
-      .select("*, alumnos_clases(*)")
+      .select(STUDENT_WITH_CLASSES_SELECT)
       .neq("sede", "pilates")
       .neq("id", foundStudent.id)
       .or(orClauses.join(","));
@@ -1473,7 +1481,7 @@ export async function findStudentByCodeOrText(rawCode: string): Promise<any | nu
 
   // 1. UUID exacto
   if (trimmed.length === 36 && (trimmed.match(/-/g) || []).length === 4) {
-    const { data } = await supabase.from("alumnos").select("*, alumnos_clases(*)").neq("sede", "pilates").eq("id", trimmed).maybeSingle();
+    const { data } = await supabase.from("alumnos").select(STUDENT_WITH_CLASSES_SELECT).neq("sede", "pilates").eq("id", trimmed).maybeSingle();
     if (data) return await resolveActiveSiblingStudent(data);
   }
 
@@ -1516,32 +1524,32 @@ export async function findStudentByCodeOrText(rawCode: string): Promise<any | nu
     // 2.0 Mapping de IDs/PINs de Profesores (ej. 1001, 1005, etc.)
     const mappedTeacherId = TEACHER_DB_ID_MAP[token] || TEACHER_DB_ID_MAP[token.toUpperCase()];
     if (mappedTeacherId) {
-      const { data: byTeacherId } = await supabase.from("alumnos").select("*, alumnos_clases(*)").eq("id", mappedTeacherId).maybeSingle();
+      const { data: byTeacherId } = await supabase.from("alumnos").select(STUDENT_WITH_CLASSES_SELECT).eq("id", mappedTeacherId).maybeSingle();
       if (byTeacherId) return await resolveActiveSiblingStudent(byTeacherId);
     }
 
     // Exact nfc_token (never match empty or 1-2 char fragments)
     if (token.trim().length >= 3) {
-      const { data: byNfc } = await supabase.from("alumnos").select("*, alumnos_clases(*)").neq("sede", "pilates").eq("nfc_token", token.trim()).limit(1).maybeSingle();
+      const { data: byNfc } = await supabase.from("alumnos").select(STUDENT_WITH_CLASSES_SELECT).neq("sede", "pilates").eq("nfc_token", token.trim()).limit(1).maybeSingle();
       if (byNfc) return await resolveActiveSiblingStudent(byNfc);
     }
 
     // Exact DNI (strictly guarded: only valid comparable DNIs >= 7 chars, never empty/short/placeholder)
     if (isValidComparableDNI(token)) {
       const normDniToken = normalizeDNI(token);
-      const { data: byDni } = await supabase.from("alumnos").select("*, alumnos_clases(*)").neq("sede", "pilates").ilike("dni", normDniToken).limit(1).maybeSingle();
+      const { data: byDni } = await supabase.from("alumnos").select(STUDENT_WITH_CLASSES_SELECT).neq("sede", "pilates").ilike("dni", normDniToken).limit(1).maybeSingle();
       if (byDni) return await resolveActiveSiblingStudent(byDni);
     }
 
     // Exact email (strictly guarded)
     if (isValidComparableEmail(token)) {
-      const { data: byEmail } = await supabase.from("alumnos").select("*, alumnos_clases(*)").neq("sede", "pilates").ilike("email", normalizeEmail(token)).limit(1).maybeSingle();
+      const { data: byEmail } = await supabase.from("alumnos").select(STUDENT_WITH_CLASSES_SELECT).neq("sede", "pilates").ilike("email", normalizeEmail(token)).limit(1).maybeSingle();
       if (byEmail) return await resolveActiveSiblingStudent(byEmail);
     }
 
     // Exact ID match if UUID
     if (token.length === 36 && (token.match(/-/g) || []).length === 4) {
-      const { data: byId } = await supabase.from("alumnos").select("*, alumnos_clases(*)").neq("sede", "pilates").eq("id", token).limit(1).maybeSingle();
+      const { data: byId } = await supabase.from("alumnos").select(STUDENT_WITH_CLASSES_SELECT).neq("sede", "pilates").eq("id", token).limit(1).maybeSingle();
       if (byId) return await resolveActiveSiblingStudent(byId);
     }
 
@@ -1549,7 +1557,7 @@ export async function findStudentByCodeOrText(rawCode: string): Promise<any | nu
     if (token.length >= 3) {
       const { data: byAltAuth } = await supabase
         .from("alumnos")
-        .select("*, alumnos_clases(*)")
+        .select(STUDENT_WITH_CLASSES_SELECT)
         .neq("sede", "pilates")
         .ilike("direccion", `%DF_ALT_AUTH:%${token}%`);
       if (byAltAuth && byAltAuth.length > 0) {
@@ -1576,7 +1584,7 @@ export async function findStudentByCodeOrText(rawCode: string): Promise<any | nu
 
     const { data: byPhone } = await supabase
       .from("alumnos")
-      .select("*, alumnos_clases(*)")
+      .select(STUDENT_WITH_CLASSES_SELECT)
       .neq("sede", "pilates")
       .or(`telefono.eq.${digits9},telefono.eq.${spaced1},telefono.eq.${spaced2},telefono.ilike.%${digits9}%`)
       .limit(1)
@@ -1590,7 +1598,7 @@ export async function findStudentByCodeOrText(rawCode: string): Promise<any | nu
     // Intento 1: Nombre completo ilike '%cleanToken%'
     const { data: byName } = await supabase
       .from("alumnos")
-      .select("*, alumnos_clases(*)")
+      .select(STUDENT_WITH_CLASSES_SELECT)
       .neq("sede", "pilates")
       .ilike("nombre_completo", `%${cleanToken}%`)
       .limit(1)
@@ -1602,7 +1610,7 @@ export async function findStudentByCodeOrText(rawCode: string): Promise<any | nu
     for (const w of words) {
       const { data: byWord } = await supabase
         .from("alumnos")
-        .select("*, alumnos_clases(*)")
+        .select(STUDENT_WITH_CLASSES_SELECT)
         .neq("sede", "pilates")
         .ilike("nombre_completo", `%${w}%`)
         .limit(1)
@@ -1623,7 +1631,7 @@ export async function findStudentByCodeOrText(rawCode: string): Promise<any | nu
     }
     const { data: byOr } = await supabase
       .from("alumnos")
-      .select("*, alumnos_clases(*)")
+      .select(STUDENT_WITH_CLASSES_SELECT)
       .neq("sede", "pilates")
       .or(orParts.join(","))
       .limit(1)
@@ -1642,16 +1650,11 @@ export async function findStudentByCodeOrText(rawCode: string): Promise<any | nu
  * 4. Si ninguna coincide: Acceso General (clase_id: null). Nunca asigna Open Class indebidamente a las 21:00h a alumnos de clases regulares.
  */
 export async function resolveClassForCheckIn(
-  student: { id: string; nombre_completo?: string; plan_activo?: string; sede?: string },
+  student: { id: string; nombre_completo?: string; plan_activo?: string; sede?: string; alumnos_clases?: any[]; clases_restantes?: number | null },
   activeSede?: string,
   preferredClaseId?: string | null
 ): Promise<CheckInClassResolution> {
-  const planLower = (student.plan_activo || "").toLowerCase();
-  const isRegularOrUnlimited = 
-    planLower.includes("regular") || 
-    planLower.includes("mensual") || 
-    planLower.includes("ilimitad") || 
-    planLower.includes("cuota");
+  let isRegularOrUnlimited = hasActiveRegularEnrollment(student);
 
   const dias = ["DOMINGO", "LUNES", "MARTES", "MIÉRCOLES", "JUEVES", "VIERNES", "SÁBADO"];
   const now = new Date();
@@ -1668,6 +1671,40 @@ export async function resolveClassForCheckIn(
     return (hh || 0) * 60 + (mm || 0);
   };
 
+  const formatMatchedClassResolution = (matchedClass: any): CheckInClassResolution => {
+    const isOpen = isOpenClassCuadrante(matchedClass);
+    const timing = resolveClassTiming(matchedClass.hora_inicio, matchedClass.hora_fin);
+
+    let customMessage = timing.timingMessage;
+    if (timing.timingStatus === "early") {
+      customMessage = `⏰ Llegada anticipada: ${timing.timingMinutes} min antes de su clase (${matchedClass.hora_inicio})`;
+    } else if (timing.timingStatus === "late") {
+      customMessage = `⚠️ Llegada con retraso: ${timing.timingMinutes} min tarde a su clase (${matchedClass.hora_inicio})`;
+    } else if (timing.timingStatus === "outside_schedule") {
+      const startMin = parseTimeToMinutes(matchedClass.hora_inicio);
+      const delta = currentMinutes - startMin;
+      customMessage = delta < 0
+        ? `⏰ Fuera de horario: Llegada ${timing.timingMinutes} min antes de su clase (${matchedClass.hora_inicio})`
+        : `⚠️ Fuera de horario: Clase finalizada (${matchedClass.hora_inicio} - ${matchedClass.hora_fin || ''})`;
+    }
+
+    return {
+      claseId: matchedClass.id,
+      claseNombre: matchedClass.nombre_clase,
+      profesor: getTeacherForClassDate(matchedClass, todayISO) || matchedClass.profesor,
+      sede: matchedClass.sede,
+      isRegular: !isOpen,
+      isOpenClass: isOpen,
+      timingStatus: timing.timingStatus,
+      timingMinutes: timing.timingMinutes,
+      timingMessage: customMessage,
+      horaInicio: matchedClass.hora_inicio,
+      horaFin: matchedClass.hora_fin
+    };
+  };
+
+  let outOfWindowEnrolledFallback: any = null;
+
   // 1. COMPROBAR CLASES REGULARES O RESERVAS DE HOY MATRICULADAS EN alumnos_clases
   try {
     const { data: enrollments } = await supabase
@@ -1676,10 +1713,15 @@ export async function resolveClassForCheckIn(
       .eq("alumno_id", student.id);
 
     if (enrollments && enrollments.length > 0) {
+      // Confirm regular status directly from live DB enrollments even if plan_activo was overwritten by a bono
+      if (!isRegularOrUnlimited && enrollments.some((e: any) => e.clases_cuadrante && !isOpenClassCuadrante(e.clases_cuadrante))) {
+        isRegularOrUnlimited = true;
+      }
+
       const todayClasses = enrollments
         .filter((e: any) => {
           const c = e.clases_cuadrante;
-          if (!c || (c.dia_semana || "").toUpperCase() !== hoyDia) return false;
+          if (!c || normalizeDay(c.dia_semana || "") !== normalizeDay(hoyDia)) return false;
           const isOpen = isOpenClassCuadrante(c);
           // Si es Open Class, SOLO cuenta como reserva de hoy si asignado_en corresponde a todayISO
           if (isOpen && e.asignado_en) {
@@ -1689,7 +1731,7 @@ export async function resolveClassForCheckIn(
         })
         .map((e: any) => e.clases_cuadrante);
 
-      let bestRegular: any = null;
+      let bestInWindow: any = null;
       let minDistance = Infinity;
 
       for (const c of todayClasses) {
@@ -1701,54 +1743,27 @@ export async function resolveClassForCheckIn(
           const dist = Math.abs(currentMinutes - startMin);
           if (dist < minDistance) {
             minDistance = dist;
-            bestRegular = c;
+            bestInWindow = c;
           }
         }
       }
 
-      // Si el alumno tiene clase hoy pero llega fuera de la ventana habitual (ej. 75 min antes o tras fin),
-      // seleccionar la clase de hoy más cercana para informar a recepción sin bloquear acceso
-      if (!bestRegular && todayClasses.length > 0) {
+      if (bestInWindow) {
+        return formatMatchedClassResolution(bestInWindow);
+      }
+
+      // Si el alumno tiene clase hoy pero llega fuera de la ventana habitual, guardar el fallback
+      // para retornarlo si recepción no ha seleccionado explícitamente otra clase activa ahora
+      if (todayClasses.length > 0) {
+        let minOutDist = Infinity;
         for (const c of todayClasses) {
           const startMin = parseTimeToMinutes(c.hora_inicio);
           const dist = Math.abs(currentMinutes - startMin);
-          if (dist < minDistance) {
-            minDistance = dist;
-            bestRegular = c;
+          if (dist < minOutDist) {
+            minOutDist = dist;
+            outOfWindowEnrolledFallback = c;
           }
         }
-      }
-
-      if (bestRegular) {
-        const isOpen = isOpenClassCuadrante(bestRegular);
-        const timing = resolveClassTiming(bestRegular.hora_inicio, bestRegular.hora_fin);
-
-        let customMessage = timing.timingMessage;
-        if (timing.timingStatus === "early") {
-          customMessage = `⏰ Llegada anticipada: ${timing.timingMinutes} min antes de su clase (${bestRegular.hora_inicio})`;
-        } else if (timing.timingStatus === "late") {
-          customMessage = `⚠️ Llegada con retraso: ${timing.timingMinutes} min tarde a su clase (${bestRegular.hora_inicio})`;
-        } else if (timing.timingStatus === "outside_schedule") {
-          const startMin = parseTimeToMinutes(bestRegular.hora_inicio);
-          const delta = currentMinutes - startMin;
-          customMessage = delta < 0
-            ? `⏰ Fuera de horario: Llegada ${timing.timingMinutes} min antes de su clase (${bestRegular.hora_inicio})`
-            : `⚠️ Fuera de horario: Clase finalizada (${bestRegular.hora_inicio} - ${bestRegular.hora_fin || ''})`;
-        }
-
-        return {
-          claseId: bestRegular.id,
-          claseNombre: bestRegular.nombre_clase,
-          profesor: bestRegular.profesor,
-          sede: bestRegular.sede,
-          isRegular: !isOpen,
-          isOpenClass: isOpen,
-          timingStatus: timing.timingStatus,
-          timingMinutes: timing.timingMinutes,
-          timingMessage: customMessage,
-          horaInicio: bestRegular.hora_inicio,
-          horaFin: bestRegular.hora_fin
-        };
       }
     }
   } catch (err) {
@@ -1805,7 +1820,7 @@ export async function resolveClassForCheckIn(
         .eq("id", preferredClaseId)
         .maybeSingle();
 
-      if (prefClass && (prefClass.dia_semana || "").toUpperCase() === hoyDia && isClassActiveOnDate(prefClass, getTodayISO())) {
+      if (prefClass && normalizeDay(prefClass.dia_semana || "") === normalizeDay(hoyDia) && isClassActiveOnDate(prefClass, getTodayISO())) {
         const startMin = parseTimeToMinutes(prefClass.hora_inicio);
         const endMin = parseTimeToMinutes(prefClass.hora_fin);
 
@@ -1833,6 +1848,11 @@ export async function resolveClassForCheckIn(
     } catch {}
   }
 
+  // 3.5. Si el alumno tiene clase matriculada hoy fuera de ventana y recepción no eligió otra activa ahora, devolver su clase de hoy
+  if (outOfWindowEnrolledFallback) {
+    return formatMatchedClassResolution(outOfWindowEnrolledFallback);
+  }
+
   // 4. COMPROBAR CLASE ACTIVA PARA EL HORARIO ACTUAL (Soporte Multi-Sede Universal)
   try {
     const { data: activeClasses } = await supabase
@@ -1849,7 +1869,7 @@ export async function resolveClassForCheckIn(
         if (!isClassActiveOnDate(c, todayDateISO)) continue;
         const startMin = parseTimeToMinutes(c.hora_inicio);
         const endMin = parseTimeToMinutes(c.hora_fin);
-        const isOpen = (c.nombre_clase || "").toUpperCase().includes("OPEN") || c.tipo_clase === "Open Class";
+        const isOpen = isOpenClassCuadrante(c);
 
         // CRÍTICO: NUNCA asignar Open Class en el fallback de proximidad a alumnos de clases regulares.
         if (isOpen && isRegularOrUnlimited) continue;
@@ -1906,16 +1926,19 @@ export async function resolveClassForCheckIn(
 }
 
 /**
- * Concilia el consumo de bono cuando un alumno con Bono ficha en el escáner de recepción:
- * - Si el alumno YA tenía reserva confirmada para la sesión de hoy en `alumnos_clases`,
- *   su clase ya fue descontada al reservar -> NO vuelve a descontar (evita doble descuento).
- * - Si el alumno con Bono acude presencialmente SIN reserva previa para hoy en `alumnos_clases`,
- *   registra su inscripción de hoy en `alumnos_clases` y descuenta 1 clase de `clases_restantes` en Supabase.
+ * Concilia el consumo de bono cuando un alumno ficha en el escáner de recepción:
+ * - Si el alumno tiene clases regulares activas y entra a su clase regular (o acceso general):
+ *   JAMÁS consume clases de su bono.
+ * - Si un alumno regular TAMBIÉN tiene bono con saldo (> 0) y entra a una Open Class (fuera de sus regulares)
+ *   sin reserva previa de hoy: descuenta 1 clase del bono (solo cuando NO esté cubierta por su tarifa regular).
+ * - Si ya tenía reserva confirmada (de pago o cortesía 0 €) para esa sesión de hoy en `alumnos_clases`:
+ *   NO vuelve a descontar (evita doble descuento).
  */
 export async function reconcileBonoConsumptionOnCheckIn(
   student: any,
   resolvedClaseId?: string | null,
-  horaInicio?: string | null
+  horaInicio?: string | null,
+  options?: { isOpenClass?: boolean; isRegularClass?: boolean }
 ): Promise<{ deducted: boolean; newBalance: number | null }> {
   if (!student?.id) return { deducted: false, newBalance: student?.clases_restantes ?? null };
 
@@ -1925,33 +1948,52 @@ export async function reconcileBonoConsumptionOnCheckIn(
   }
 
   const planLower = (student.plan_activo || "").toLowerCase().trim();
-  const isRegularOrUnlimited =
-    planLower.includes("regular") ||
-    planLower.includes("mensual") ||
-    planLower.includes("ilimitad") ||
-    planLower.includes("cuota") ||
-    student.clases_restantes === null ||
-    student.clases_restantes === undefined;
+  if (planLower.includes("ilimitad")) {
+    return { deducted: false, newBalance: student.clases_restantes ?? null };
+  }
 
-  if (isRegularOrUnlimited) {
+  // Sin saldo numérico de bono -> nada que descontar
+  if (student.clases_restantes === null || student.clases_restantes === undefined) {
     return { deducted: false, newBalance: student.clases_restantes ?? null };
   }
 
   try {
-    // Si se resolvió una clase específica, verificar que sea una Open Class (nunca descontar bono por asistir a clase regular)
-    if (resolvedClaseId) {
+    const isRegularStudent = hasActiveRegularEnrollment(student);
+
+    // Determinar con precisión si la clase resuelta es una Open Class
+    let isResolvedOpenClass = false;
+    if (typeof options?.isOpenClass === "boolean") {
+      isResolvedOpenClass = options.isOpenClass;
+    } else if (options?.isRegularClass === true) {
+      isResolvedOpenClass = false;
+    } else if (resolvedClaseId) {
       const normId = normalizeClaseId(resolvedClaseId);
-      const isDefaultOC = DEFAULT_STUDIO2_OPEN_CLASSES.some(c => c.id === normId) || Boolean(LEGACY_ID_MAP[resolvedClaseId]);
-      if (!isDefaultOC) {
+      const isDefaultOC =
+        OPEN_CLASS_CANONICAL_IDS.has(normId) ||
+        OPEN_CLASS_CANONICAL_IDS.has(normId.toLowerCase()) ||
+        DEFAULT_STUDIO2_OPEN_CLASSES.some(c => c.id === normId) ||
+        Boolean(LEGACY_ID_MAP[resolvedClaseId]);
+      if (isDefaultOC) {
+        isResolvedOpenClass = true;
+      } else {
         const { data: clRow } = await supabase
           .from("clases_cuadrante")
           .select("id, nombre_clase, profesor")
           .eq("id", normId)
           .maybeSingle();
-        if (clRow && !isOpenClassCuadrante(clRow)) {
-          return { deducted: false, newBalance: student.clases_restantes ?? null };
-        }
+        isResolvedOpenClass = Boolean(clRow && isOpenClassCuadrante(clRow));
       }
+    }
+
+    // REGLA CRÍTICA: Para un alumno con clases regulares activas, JAMÁS descontar bono si la clase
+    // es su clase regular o acceso general (solo si entra explícitamente a una Open Class fuera de sus regulares).
+    if (isRegularStudent && !isResolvedOpenClass) {
+      return { deducted: false, newBalance: student.clases_restantes ?? null };
+    }
+
+    // Para cualquier alumno, si se resolvió una clase concreta y NO es Open Class, nunca descontar bono.
+    if (!isRegularStudent && resolvedClaseId && !isResolvedOpenClass) {
+      return { deducted: false, newBalance: student.clases_restantes ?? null };
     }
 
     const todayNow = new Date();
@@ -1978,7 +2020,7 @@ export async function reconcileBonoConsumptionOnCheckIn(
       return { deducted: false, newBalance: 0 };
     }
 
-    // 2. Comprobar si ya tenía reserva hoy en alumnos_clases (lo que implica que ya se descontó al reservar)
+    // 2. Comprobar si ya tenía reserva hoy en alumnos_clases (pago o cortesía 0 € -> ya gestionada, no descontar)
     let acQuery = supabase
       .from("alumnos_clases")
       .select("id, clase_id, asignado_en")
@@ -1996,12 +2038,12 @@ export async function reconcileBonoConsumptionOnCheckIn(
     }
 
     if (todayBookings && todayBookings.length > 0) {
-      // Ya tenía reserva para esta sesión hoy -> el bono ya fue descontado al reservar
+      // Ya tenía reserva para esta sesión hoy -> el bono ya fue descontado al reservar (o es cortesía 0 €)
       student.clases_restantes = currentBalance;
       return { deducted: false, newBalance: currentBalance };
     }
 
-    // 3. No tenía reserva previa para hoy (walk-in con bono): insertar PRIMERO en alumnos_clases para hoy y solo si tiene éxito descontar 1 clase
+    // 3. No tenía reserva previa para hoy (walk-in con bono en Open Class): insertar PRIMERO en alumnos_clases para hoy y solo si tiene éxito descontar 1 clase
     if (resolvedClaseId) {
       const normClassId = normalizeClaseId(resolvedClaseId);
       const cleanHour = (horaInicio || "19:00").trim();
@@ -2034,7 +2076,13 @@ export async function reconcileBonoConsumptionOnCheckIn(
   }
 }
 
-export { evaluateReceptionAccess, isCuotaImpagada, dispatchAccessDenied } from "./accessControlService";
+export {
+  evaluateReceptionAccess,
+  isCuotaImpagada,
+  dispatchAccessDenied,
+  hasActiveRegularEnrollment,
+  getCheckInPlanSummary,
+} from "./accessControlService";
 export type { AccessEvaluationResult, AccessDenialReason, StudentAccessCandidate } from "./accessControlService";
 
 

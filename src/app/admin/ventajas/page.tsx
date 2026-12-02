@@ -535,9 +535,27 @@ export default function AdminVentajasPage() {
         deleteBonoAlumno(bono.id);
         if (bono.alumno_id) {
           try {
+            const { data: stRow } = await supabase
+              .from("alumnos")
+              .select("id, plan_activo, direccion, alumnos_clases(clase_id, asignado_en, clases_cuadrante(id, nombre_clase, profesor))")
+              .eq("id", bono.alumno_id)
+              .maybeSingle();
+
+            const keepRegular = stRow ? isRegularClassStudent(stRow) : false;
+            const currentPlanLower = String(stRow?.plan_activo || "").toLowerCase();
+            const restoredPlan =
+              keepRegular
+                ? (currentPlanLower.includes("regular") ? stRow?.plan_activo : "Clases Regulares")
+                : "Sin Plan Activo";
+            const cleanedDir = upsertStudentBonoMetaInDireccion(stRow?.direccion, null);
+
             await supabase
               .from("alumnos")
-              .update({ clases_restantes: 0, plan_activo: "Sin Plan Activo" })
+              .update({
+                clases_restantes: keepRegular ? null : 0,
+                plan_activo: restoredPlan,
+                ...(cleanedDir !== null ? { direccion: cleanedDir } : {})
+              })
               .eq("id", bono.alumno_id);
           } catch (e) {
             console.warn("Error resetting student in Supabase:", e);
@@ -695,7 +713,7 @@ export default function AdminVentajasPage() {
       if (targetStudent && linkedStudentId) {
         const { data: freshRow } = await supabase
           .from("alumnos")
-          .select("*")
+          .select("*, alumnos_clases(clase_id, asignado_en, clases_cuadrante(id, nombre_clase, profesor))")
           .eq("id", linkedStudentId)
           .maybeSingle();
         const baseRow = freshRow || targetStudent;

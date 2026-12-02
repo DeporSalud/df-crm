@@ -9,7 +9,7 @@ import { useSede } from '@/context/SedeContext';
 import AccessDeniedOverlay from '@/components/AccessDeniedOverlay';
 import WebcamScannerModal from '@/components/WebcamScannerModal';
 import { HardwareScannerDebouncer } from '@/lib/scannerDebounce';
-import { evaluateReceptionAccess, dispatchAccessDenied } from '@/lib/accessControlService';
+import { evaluateReceptionAccess, dispatchAccessDenied, getCheckInPlanSummary } from '@/lib/accessControlService';
 import { 
   findStudentByCodeOrText, 
   resolveClassForCheckIn, 
@@ -258,8 +258,11 @@ export default function RecepcionScanWidget({
       return;
     }
 
-    // 6. Conciliar consumo de bono (descuenta 1 clase si acude sin reserva previa de hoy; evita doble descuento si ya reservó)
-    await reconcileBonoConsumptionOnCheckIn(alumno, resolved.claseId, resolved.horaInicio);
+    // 6. Conciliar consumo de bono (nunca descuenta en clase regular; solo Open Class sin reserva previa)
+    const reconcileRes = await reconcileBonoConsumptionOnCheckIn(alumno, resolved.claseId, resolved.horaInicio, {
+      isOpenClass: resolved.isOpenClass,
+      isRegularClass: resolved.isRegular,
+    });
 
     // 7. Sincronizar asistencia en Open Class si la clase resuelta es una Open Class
     if (resolved.isOpenClass && resolved.claseId) {
@@ -284,16 +287,8 @@ export default function RecepcionScanWidget({
 
     // 8. Check-in Exitoso: Feedback Sonoro y Notificación Visual
     playFeedbackSound('success');
-    const planLower = (alumno.plan_activo || '').toLowerCase().trim();
-    const isRegular =
-      planLower.includes('regular') ||
-      planLower.includes('mensual') ||
-      planLower.includes('ilimitad') ||
-      alumno.clases_restantes === null;
-
-    const saldoInfo = !isRegular
-      ? `(Bono: ${alumno.clases_restantes ?? 0} clases de saldo)`
-      : '(Cuota Regular Mensual)';
+    const planSummary = getCheckInPlanSummary(alumno, resolved, reconcileRes);
+    const saldoInfo = `(${planSummary.saldoInfo})`;
 
     const classDetailStr = resolved.claseNombre ? ` • ${resolved.claseNombre}` : '';
 
@@ -308,7 +303,7 @@ export default function RecepcionScanWidget({
     const resultado: ScanResult = {
       status: 'success',
       nombre: alumno.nombre_completo,
-      plan: `${alumno.plan_activo || 'Cuota Activa'} ${saldoInfo}`.trim(),
+      plan: `${planSummary.displayPlan} ${saldoInfo}`.trim(),
       mensaje: resolved.claseNombre ? `Entrada autorizada: ${resolved.claseNombre}` : 'Entrada autorizada',
       detalle: resolved.profesor 
         ? `Prof: ${resolved.profesor} • ${formatSedeName(resolved.sede || effectiveSede)}`

@@ -294,7 +294,10 @@ export default function AccessDeniedOverlay({
     };
 
     await supabase.from("asistencias").insert([asistenciaPayload]);
-    await reconcileBonoConsumptionOnCheckIn(authorizedStudent, resolved.claseId, resolved.horaInicio);
+    await reconcileBonoConsumptionOnCheckIn(authorizedStudent, resolved.claseId, resolved.horaInicio, {
+      isOpenClass: resolved.isOpenClass,
+      isRegularClass: resolved.isRegular,
+    });
 
     if (resolved.isOpenClass && resolved.claseId) {
       const todayNow = new Date();

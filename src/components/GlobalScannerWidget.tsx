@@ -24,7 +24,7 @@ import HistoricoEntradasModal from "@/components/HistoricoEntradasModal";
 import AccessDeniedOverlay from "@/components/AccessDeniedOverlay";
 import PilatesWelcomeModal from "@/components/PilatesWelcomeModal";
 import { HardwareScannerDebouncer } from "@/lib/scannerDebounce";
-import { evaluateReceptionAccess, dispatchAccessDenied } from "@/lib/accessControlService";
+import { evaluateReceptionAccess, dispatchAccessDenied, getCheckInPlanSummary } from "@/lib/accessControlService";
 import { playSawtoothAlarm, playSuccessChime } from "@/lib/soundUtils";
 import { publishSyncEvent, subscribeSyncEvent } from "@/lib/syncEventBus";
 import {
@@ -418,8 +418,11 @@ export default function GlobalScannerWidget() {
         console.warn("[GlobalScanner] Nota de inserción asistencia:", assistError.message);
       }
 
-      // Conciliar consumo de bono (descuenta 1 clase si acude sin reserva previa de hoy; evita doble descuento si ya reservó)
-      await reconcileBonoConsumptionOnCheckIn(student, resolved.claseId, resolved.horaInicio);
+      // Conciliar consumo de bono (nunca descuenta en clase regular; solo si entra a Open Class sin reserva previa)
+      const reconcileRes = await reconcileBonoConsumptionOnCheckIn(student, resolved.claseId, resolved.horaInicio, {
+        isOpenClass: resolved.isOpenClass,
+        isRegularClass: resolved.isRegular,
+      });
 
       // Sincronizar asistencia en Open Class ÚNICAMENTE si la clase resuelta es una Open Class
       if (resolved.isOpenClass && resolved.claseId) {
@@ -439,13 +442,9 @@ export default function GlobalScannerWidget() {
       // 4. Feedback Sonoro y Notificación Visual
       playFeedbackSound("success");
 
-      const planLower = (student.plan_activo || "").toLowerCase().trim();
-      const isRegular = planLower.includes("regular") || planLower.includes("mensual") || planLower.includes("ilimitad") || student.clases_restantes === null;
-      const saldoInfo = !isRegular 
-        ? `Bono (${student.clases_restantes ?? 0} clases de saldo)` 
-        : "Cuota Regular Mensual";
+      const planSummary = getCheckInPlanSummary(student, resolved, reconcileRes);
       const timingNotice = resolved.timingMessage ? ` • ${resolved.timingMessage}` : "";
-      const notificationDetail = `${saldoInfo} • ${resolved.claseNombre}${timingNotice}`;
+      const notificationDetail = `${planSummary.saldoInfo} • ${resolved.claseNombre}${timingNotice}`;
 
       // Log en auditoría
       await logActivity({
@@ -465,8 +464,8 @@ export default function GlobalScannerWidget() {
         id: "scan_" + Date.now(),
         studentId: student.id,
         nombreCompleto: student.nombre_completo,
-        planActivo: student.plan_activo || "Clases Regulares",
-        clasesRestantes: student.clases_restantes,
+        planActivo: planSummary.displayPlan,
+        clasesRestantes: planSummary.isRegular ? null : student.clases_restantes,
         estado: "Activo",
         hora: horaActual,
         fecha: fechaActual,
