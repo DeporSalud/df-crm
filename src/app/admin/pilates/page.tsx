@@ -1605,7 +1605,7 @@ export default function SoloPilatesPage() {
                           ? "bg-rose-600 text-white"
                           : "bg-teal-600 text-white"
                         : f.id === "pendientes" && kpis.renovacionesPendientes > 0
-                        ? "bg-rose-500/12 text-rose-600 dark:text-rose-400 border border-rose-500/35 hover:bg-rose-500/20"
+                        ? "bg-rose-500/20 text-rose-400 border border-rose-500/45 hover:bg-rose-500/30"
                         : "bg-[var(--color-bg)] text-[var(--color-text-secondary)] border border-[var(--color-border)] hover:text-[var(--color-text-title)]"
                     }`}
                   >
@@ -1899,11 +1899,11 @@ export default function SoloPilatesPage() {
                           </td>
                           <td className="py-3 px-2 font-mono">
                             {isUnpaid ? (
-                              <div className="inline-flex flex-col items-start rounded-xl bg-rose-500/15 border border-rose-500/45 px-2.5 py-1">
-                                <span className="font-extrabold text-rose-600 dark:text-rose-400 whitespace-nowrap">
+                              <div className="inline-flex flex-col items-start rounded-xl bg-rose-500/20 border border-rose-500/55 px-2.5 py-1">
+                                <span className="font-extrabold text-rose-400 whitespace-nowrap">
                                   {s.importe_cuota.toFixed(2)} €
                                 </span>
-                                <span className="font-sans text-[10px] font-bold text-rose-600 dark:text-rose-400 whitespace-nowrap">
+                                <span className="font-sans text-[10px] font-bold text-rose-400 whitespace-nowrap">
                                   Impago {currentMonthShort} · {s.metodo_pago}
                                 </span>
                               </div>
@@ -1953,7 +1953,7 @@ export default function SoloPilatesPage() {
                                   Baja
                                 </span>
                               ) : isUnpaid ? (
-                                <span className="inline-flex items-center rounded-full bg-rose-500/15 border border-rose-500/45 px-2.5 py-0.5 text-[11px] font-extrabold text-rose-600 dark:text-rose-400 whitespace-nowrap">
+                                <span className="inline-flex items-center rounded-full bg-rose-500/20 border border-rose-500/55 px-2.5 py-0.5 text-[11px] font-extrabold text-rose-400 whitespace-nowrap">
                                   Impago {currentMonthShort}
                                 </span>
                               ) : (

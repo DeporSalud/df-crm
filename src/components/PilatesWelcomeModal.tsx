@@ -49,10 +49,10 @@ function PilatesToastCard({ event, onDismiss, autoCloseMs }: PilatesToastCardPro
   const mesCorto = formatPilatesMonthShort();
 
   const accentBorder = isImpago
-    ? "border-rose-500/70 shadow-rose-500/20"
+    ? "border-rose-500/80 shadow-rose-500/25"
     : isBaja
-    ? "border-amber-500/70 shadow-amber-500/20"
-    : "border-emerald-500/65 shadow-emerald-500/15";
+    ? "border-amber-500/75 shadow-amber-500/20"
+    : "border-emerald-500/70 shadow-emerald-500/15";
 
   const barBg = isImpago
     ? "bg-rose-500"
@@ -86,9 +86,9 @@ function PilatesToastCard({ event, onDismiss, autoCloseMs }: PilatesToastCardPro
           <div
             className={`w-14 h-14 shrink-0 rounded-2xl overflow-hidden border-2 bg-[var(--color-bg)] flex items-center justify-center ${
               isImpago
-                ? "border-rose-500/70"
+                ? "border-rose-500/80"
                 : isBaja
-                ? "border-amber-500/70"
+                ? "border-amber-500/75"
                 : "border-emerald-500/70"
             }`}
           >
@@ -114,10 +114,10 @@ function PilatesToastCard({ event, onDismiss, autoCloseMs }: PilatesToastCardPro
                   <span
                     className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-extrabold uppercase tracking-wider ${
                       isImpago
-                        ? "bg-rose-500/15 text-rose-600 dark:text-rose-400"
+                        ? "bg-rose-500/20 text-rose-400"
                         : isBaja
-                        ? "bg-amber-500/15 text-amber-600 dark:text-amber-400"
-                        : "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
+                        ? "bg-amber-500/20 text-amber-400"
+                        : "bg-emerald-500/20 text-emerald-400"
                     }`}
                   >
                     {isImpago || isBaja ? (
@@ -133,7 +133,7 @@ function PilatesToastCard({ event, onDismiss, autoCloseMs }: PilatesToastCardPro
                         : "Entrada registrada"}
                     </span>
                   </span>
-                  <span className="inline-flex items-center gap-1 text-[10px] font-bold text-teal-600 dark:text-teal-400">
+                  <span className="inline-flex items-center gap-1 text-[10px] font-bold text-teal-400">
                     <Sparkles size={10} />
                     <span>Pilates</span>
                   </span>
@@ -155,14 +155,14 @@ function PilatesToastCard({ event, onDismiss, autoCloseMs }: PilatesToastCardPro
 
             <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px]">
               <span className="inline-flex items-center gap-1 rounded-lg bg-[var(--color-bg)] border border-[var(--color-border)] px-2 py-0.5 font-mono font-bold text-[var(--color-text-title)]">
-                <Clock size={11} className="text-emerald-500 shrink-0" />
+                <Clock size={11} className="text-emerald-400 shrink-0" />
                 <span>{event.horaEntrada}</span>
               </span>
-              <span className="inline-flex items-center gap-1 rounded-lg bg-[var(--color-bg)] border border-[var(--color-border)] px-2 py-0.5 font-mono font-bold text-teal-600 dark:text-teal-400">
+              <span className="inline-flex items-center gap-1 rounded-lg bg-[var(--color-bg)] border border-[var(--color-border)] px-2 py-0.5 font-mono font-bold text-teal-400">
                 <QrCode size={11} className="shrink-0" />
                 <span>{event.codigoQr}</span>
               </span>
-              <span className="inline-flex items-center rounded-lg bg-teal-500/12 border border-teal-500/30 px-2 py-0.5 font-bold text-teal-700 dark:text-teal-300">
+              <span className="inline-flex items-center rounded-lg bg-teal-500/15 border border-teal-500/35 px-2 py-0.5 font-bold text-teal-300">
                 {countLabel}
               </span>
             </div>
@@ -173,9 +173,9 @@ function PilatesToastCard({ event, onDismiss, autoCloseMs }: PilatesToastCardPro
         <div
           className={`rounded-xl border px-2.5 py-1.5 text-[11px] leading-snug break-words flex items-center justify-between gap-2 ${
             isImpago
-              ? "bg-rose-500/12 border-rose-500/35 text-rose-700 dark:text-rose-300 font-bold"
+              ? "bg-rose-500/20 border-rose-500/45 text-rose-300 font-bold"
               : isBaja
-              ? "bg-amber-500/12 border-amber-500/35 text-amber-700 dark:text-amber-300 font-semibold"
+              ? "bg-amber-500/18 border-amber-500/40 text-amber-300 font-semibold"
               : "bg-[var(--color-bg)] border-[var(--color-border)] text-[var(--color-text-secondary)]"
           }`}
         >
@@ -225,7 +225,7 @@ export default function PilatesWelcomeModal({
   return (
     <div
       aria-label="Notificaciones discretas de acceso Solo Pilates"
-      className="fixed bottom-4 right-4 z-[60] flex flex-col gap-2.5 w-[min(92vw,375px)] pointer-events-none"
+      className="fixed top-4 right-4 z-[60] flex flex-col gap-2.5 w-[min(92vw,375px)] pointer-events-none"
     >
       {list.slice(0, 3).map((evt) => (
         <PilatesToastCard

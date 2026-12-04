@@ -1230,19 +1230,43 @@ export function initPilatesCrossPcSync(): void {
 
     if (Array.isArray(detail.attendances)) {
       const localAtt = getPilatesAttendances();
-      const attMap = new Map<string, PilatesAttendance>();
-      for (const a of localAtt) attMap.set(a.id, a);
+      const mergedList = [...localAtt];
       let attChanged = false;
       for (const incomingAtt of detail.attendances as PilatesAttendance[]) {
-        const prev = attMap.get(incomingAtt.id);
-        if (!prev || prev.salida_anticipada !== incomingAtt.salida_anticipada) {
-          attMap.set(incomingAtt.id, incomingAtt);
+        const incTime = new Date(incomingAtt.fecha_hora).getTime();
+        const existingIdx = mergedList.findIndex(
+          (loc) =>
+            loc.id === incomingAtt.id ||
+            (loc.alumno_id === incomingAtt.alumno_id &&
+              !isNaN(incTime) &&
+              Math.abs(new Date(loc.fecha_hora).getTime() - incTime) < 5000)
+        );
+        if (existingIdx < 0) {
+          mergedList.push(incomingAtt);
           attChanged = true;
           changed = true;
+        } else {
+          const prev = mergedList[existingIdx];
+          if (
+            prev.salida_anticipada !== incomingAtt.salida_anticipada ||
+            (!prev.centro && incomingAtt.centro)
+          ) {
+            mergedList[existingIdx] = {
+              ...prev,
+              salida_anticipada: prev.salida_anticipada || incomingAtt.salida_anticipada,
+              centro: prev.centro || incomingAtt.centro,
+              origen_pc:
+                prev.origen_pc === "Nube / Recepción" && incomingAtt.origen_pc
+                  ? incomingAtt.origen_pc
+                  : prev.origen_pc,
+            };
+            attChanged = true;
+            changed = true;
+          }
         }
       }
       if (attChanged) {
-        const mergedAtt = Array.from(attMap.values()).sort((a, b) =>
+        const mergedAtt = mergedList.sort((a, b) =>
           (b.fecha_hora || "").localeCompare(a.fecha_hora || "")
         );
         writePilatesAttendancesLocal(mergedAtt, false);
