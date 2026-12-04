@@ -32,17 +32,25 @@ import {
   Clock,
   History,
   LogOut,
+  ArrowUpDown,
+  ArrowUp,
+  ArrowDown,
+  MapPin,
+  Landmark,
 } from "lucide-react";
 import { isRealtimeSyncConnected, subscribeSyncEvent } from "@/lib/syncEventBus";
 import {
+  PILATES_CENTROS,
   PILATES_PLAN_PRESETS,
   PILATES_SESSION_DURATION_MINUTES,
   PilatesActiveRoomSession,
   PilatesAttendance,
+  PilatesCentro,
   PilatesImportPreview,
   PilatesMetodoPago,
   PilatesPayment,
   PilatesPlanType,
+  PilatesPopupScope,
   PilatesSecurityConfig,
   PilatesStudent,
   compressPilatesPhoto,
@@ -52,20 +60,27 @@ import {
   exportPilatesAttendancesCsv,
   exportPilatesPaymentsCsv,
   finalizarSesionSalaPilates,
+  formatPilatesIbanDisplay,
+  formatPilatesMonthShort,
   getCurrentYearMonth,
   getDesktopNotificationPermission,
   getPilatesActiveRoomSessions,
   getPilatesAttendances,
   getPilatesDashboardKpis,
   getPilatesInitials,
+  getPilatesMonthlyAttendanceMap,
   getPilatesPayments,
+  getPilatesPlanMonthlyClasses,
   getPilatesSecurityConfig,
   getPilatesStudents,
   getTodayISO,
   importPilatesStudentsBatch,
+  inferPilatesCentroFromOrigin,
   initPilatesCrossPcSync,
   isPilatesSessionUnlocked,
+  isPilatesStudentUnpaidCurrentMonth,
   lockPilatesSession,
+  matchesPilatesSearch,
   parsePilatesImportFile,
   processPilatesScan,
   registrarCobroPilates,
@@ -78,8 +93,11 @@ import {
 } from "@/lib/pilatesService";
 
 type PilatesSubTab = "alumnos" | "historial" | "facturacion" | "importar" | "recepcion";
-type StudentFilter = "activos" | "bajas" | "all" | "bonos" | "pendientes";
+type StudentFilter = "activos" | "bajas" | "all" | "pendientes";
 type HistoryDateFilter = "hoy" | "ayer" | "7dias" | "todas" | "fecha";
+type CuotaSortOrder = "default" | "asc" | "desc";
+type MetodoIbanFilter = "all" | PilatesMetodoPago | "con_iban" | "sin_iban";
+type CenterFilter = "todos" | PilatesCentro;
 
 const BILLING_MONTHS = [
   { value: "2026-09", label: "Septiembre 2026" },
@@ -120,6 +138,10 @@ export default function SoloPilatesPage() {
   // --- Filters ---
   const [searchQuery, setSearchQuery] = useState("");
   const [studentFilter, setStudentFilter] = useState<StudentFilter>("activos");
+  const [cuotaFilterValue, setCuotaFilterValue] = useState<string>("all");
+  const [cuotaSortOrder, setCuotaSortOrder] = useState<CuotaSortOrder>("default");
+  const [metodoIbanFilter, setMetodoIbanFilter] = useState<MetodoIbanFilter>("all");
+  const [centerFilter, setCenterFilter] = useState<CenterFilter>("todos");
   const [visibleLimit, setVisibleLimit] = useState<number>(60);
   const [showTarifarioCard, setShowTarifarioCard] = useState<boolean>(false);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
@@ -128,7 +150,7 @@ export default function SoloPilatesPage() {
   const [historySearchQuery, setHistorySearchQuery] = useState<string>("");
   const [selectedBillingMonth, setSelectedBillingMonth] = useState<string>(() => {
     const cur = getCurrentYearMonth();
-    return BILLING_MONTHS.some((m) => m.value === cur) ? cur : "2026-11";
+    return BILLING_MONTHS.some((m) => m.value === cur) ? cur : "2026-12";
   });
 
   // --- Native <dialog> Refs & Accessible Heading IDs ---
@@ -190,6 +212,7 @@ export default function SoloPilatesPage() {
   const [isDraggingFile, setIsDraggingFile] = useState(false);
 
   // --- Security Config Form State ---
+  const [pcCentroInput, setPcCentroInput] = useState<PilatesCentro>("Paseo Castilla");
   const [pcAliasInput, setPcAliasInput] = useState("");
   const [currentPinForChange, setCurrentPinForChange] = useState("");
   const [newPinForChange, setNewPinForChange] = useState("");
@@ -208,9 +231,26 @@ export default function SoloPilatesPage() {
     setAttendances(getPilatesAttendances());
     const cfg = getPilatesSecurityConfig();
     setSecurityCfg(cfg);
+    setPcCentroInput(cfg.centro || "Paseo Castilla");
     setPcAliasInput((prev) => prev || cfg.pcAlias);
     setRealtimeOnline(isRealtimeSyncConnected());
     setNotifPermission(getDesktopNotificationPermission());
+  }, []);
+
+  // Sincronización de pestaña activa con el menú lateral exclusivo de Solo Pilates
+  useEffect(() => {
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent("df_pilates_tab_changed", { detail: { tab: activeTab } }));
+    }
+  }, [activeTab]);
+
+  useEffect(() => {
+    const onSelectTabFromSidebar = (e: Event) => {
+      const tab = (e as CustomEvent)?.detail?.tab as PilatesSubTab | undefined;
+      if (tab) setActiveTab(tab);
+    };
+    window.addEventListener("df_pilates_select_tab", onSelectTabFromSidebar);
+    return () => window.removeEventListener("df_pilates_select_tab", onSelectTabFromSidebar);
   }, []);
 
   useEffect(() => {
@@ -259,11 +299,27 @@ export default function SoloPilatesPage() {
     };
   }, [refreshAllPilatesData]);
 
+  const currentMonth = getCurrentYearMonth();
+  const currentMonthShort = formatPilatesMonthShort(currentMonth);
+
+  const monthlyAttendanceMap = useMemo(
+    () => getPilatesMonthlyAttendanceMap(attendances, currentMonth),
+    [attendances, currentMonth]
+  );
+
   // --- Sesiones Activas en Sala Ahora (50 minutos exactos desde entrada QR / manual) ---
   const activeRoomSessions: PilatesActiveRoomSession[] = useMemo(
     () => getPilatesActiveRoomSessions(nowMs),
     [attendances, students, nowMs]
   );
+
+  const filteredActiveRoomSessions = useMemo(() => {
+    if (centerFilter === "todos") return activeRoomSessions;
+    return activeRoomSessions.filter((sess) => {
+      const c = inferPilatesCentroFromOrigin(sess.attendance.origen_pc, sess.attendance.centro);
+      return c === centerFilter;
+    });
+  }, [activeRoomSessions, centerFilter]);
 
   const activeRoomByStudentId = useMemo(() => {
     const map = new Map<string, PilatesActiveRoomSession>();
@@ -283,6 +339,19 @@ export default function SoloPilatesPage() {
     [students, attendances, payments, selectedBillingMonth, nowMs]
   );
 
+  const availableCuotas = useMemo(() => {
+    const counts = new Map<number, number>();
+    for (const s of students) {
+      if (studentFilter === "activos" && s.estado === "Baja") continue;
+      if (studentFilter === "bajas" && s.estado !== "Baja") continue;
+      const amt = Math.round((Number(s.importe_cuota) || 0) * 100) / 100;
+      counts.set(amt, (counts.get(amt) || 0) + 1);
+    }
+    return Array.from(counts.entries())
+      .map(([amount, count]) => ({ amount, count }))
+      .sort((a, b) => a.amount - b.amount);
+  }, [students, studentFilter]);
+
   const filteredHistoryAttendances = useMemo(() => {
     const todayIso = getTodayISO();
     const yesterdayDate = new Date(nowMs - 24 * 60 * 60 * 1000);
@@ -290,7 +359,6 @@ export default function SoloPilatesPage() {
       yesterdayDate.getMonth() + 1
     ).padStart(2, "0")}-${String(yesterdayDate.getDate()).padStart(2, "0")}`;
     const sevenDaysAgoMs = nowMs - 7 * 24 * 60 * 60 * 1000;
-    const q = historySearchQuery.trim().toLowerCase();
 
     return attendances.filter((a) => {
       if (historyDateFilter === "hoy" && a.fecha_iso !== todayIso) return false;
@@ -302,45 +370,85 @@ export default function SoloPilatesPage() {
         const t = new Date(a.fecha_hora).getTime();
         if (isNaN(t) || t < sevenDaysAgoMs) return false;
       }
-      if (!q) return true;
-      return (
-        a.alumno_nombre.toLowerCase().includes(q) ||
-        a.codigo_qr.toLowerCase().includes(q) ||
-        a.tipo_plan.toLowerCase().includes(q) ||
-        a.fecha_iso.includes(q)
+      if (centerFilter !== "todos") {
+        const attCentro = inferPilatesCentroFromOrigin(a.origen_pc, a.centro);
+        if (attCentro !== centerFilter) return false;
+      }
+      return matchesPilatesSearch(
+        [a.alumno_nombre, a.codigo_qr, a.tipo_plan, a.fecha_iso, a.origen_pc, a.centro],
+        historySearchQuery
       );
     });
-  }, [attendances, historyDateFilter, historyCustomDate, historySearchQuery, nowMs]);
+  }, [attendances, historyDateFilter, historyCustomDate, historySearchQuery, centerFilter, nowMs]);
 
   const filteredStudents = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    return students.filter((s) => {
+    const filtered = students.filter((s) => {
       if (studentFilter === "activos" && s.estado === "Baja") return false;
-      if (studentFilter === "bonos" && (!s.es_bono || s.estado === "Baja")) return false;
       if (
         studentFilter === "pendientes" &&
-        !(
-          s.estado === "Activo" &&
-          (s.estado_cuota === "Renovación Pendiente" ||
-            (s.es_bono && (s.sesiones_restantes ?? 0) <= 0))
-        )
+        !isPilatesStudentUnpaidCurrentMonth(s, currentMonth)
       ) {
         return false;
       }
       if (studentFilter === "bajas" && s.estado !== "Baja") return false;
 
-      if (!q) return true;
-      return (
-        s.nombre_completo.toLowerCase().includes(q) ||
-        s.dni.toLowerCase().includes(q) ||
-        s.telefono.toLowerCase().includes(q) ||
-        s.email.toLowerCase().includes(q) ||
-        s.codigo_qr.toLowerCase().includes(q) ||
-        (s.num_socio || "").toLowerCase().includes(q) ||
-        (s.notas_salud || "").toLowerCase().includes(q)
+      if (cuotaFilterValue !== "all") {
+        const targetAmt = parseFloat(cuotaFilterValue);
+        const studentAmt = Math.round((Number(s.importe_cuota) || 0) * 100) / 100;
+        if (!isNaN(targetAmt) && Math.abs(studentAmt - targetAmt) > 0.009) return false;
+      }
+
+      if (metodoIbanFilter === "con_iban" && !s.iban?.trim()) return false;
+      if (metodoIbanFilter === "sin_iban" && Boolean(s.iban?.trim())) return false;
+      if (
+        metodoIbanFilter !== "all" &&
+        metodoIbanFilter !== "con_iban" &&
+        metodoIbanFilter !== "sin_iban" &&
+        s.metodo_pago !== metodoIbanFilter
+      ) {
+        return false;
+      }
+
+      return matchesPilatesSearch(
+        [
+          s.nombre_completo,
+          s.dni,
+          s.telefono,
+          s.email,
+          s.codigo_qr,
+          s.num_socio,
+          s.notas_salud,
+          s.iban,
+          s.tipo_plan,
+        ],
+        searchQuery
       );
     });
-  }, [students, searchQuery, studentFilter]);
+
+    if (cuotaSortOrder === "asc") {
+      return [...filtered].sort(
+        (a, b) =>
+          (Number(a.importe_cuota) || 0) - (Number(b.importe_cuota) || 0) ||
+          a.nombre_completo.localeCompare(b.nombre_completo, "es")
+      );
+    }
+    if (cuotaSortOrder === "desc") {
+      return [...filtered].sort(
+        (a, b) =>
+          (Number(b.importe_cuota) || 0) - (Number(a.importe_cuota) || 0) ||
+          a.nombre_completo.localeCompare(b.nombre_completo, "es")
+      );
+    }
+    return filtered;
+  }, [
+    students,
+    searchQuery,
+    studentFilter,
+    cuotaFilterValue,
+    metodoIbanFilter,
+    cuotaSortOrder,
+    currentMonth,
+  ]);
 
   const visibleStudents = useMemo(
     () => filteredStudents.slice(0, visibleLimit),
@@ -374,14 +482,8 @@ export default function SoloPilatesPage() {
   }, [filteredPayments]);
 
   const pendingRenewalStudents = useMemo(
-    () =>
-      students.filter(
-        (s) =>
-          s.estado === "Activo" &&
-          (s.estado_cuota === "Renovación Pendiente" ||
-            (s.es_bono && (s.sesiones_restantes ?? 0) <= 0))
-      ),
-    [students]
+    () => students.filter((s) => isPilatesStudentUnpaidCurrentMonth(s, currentMonth)),
+    [students, currentMonth]
   );
 
   // --- Handlers: Security Lock ---
@@ -437,12 +539,13 @@ export default function SoloPilatesPage() {
     setFormFotoUrl(student.foto_url);
     setFormPlan(student.tipo_plan);
     setFormImporte(String(student.importe_cuota));
-    setFormSesiones(String(student.sesiones_restantes ?? 4));
+    const planClasses = getPilatesPlanMonthlyClasses(student.tipo_plan);
+    setFormSesiones(String(planClasses ?? student.sesiones_totales_bono ?? 8));
     setFormMetodoPago(student.metodo_pago);
     setFormIban(student.iban);
     setFormEstado(student.estado);
     setFormEstadoCuota(
-      student.estado_cuota === "Renovación Pendiente" ? "Renovación Pendiente" : "Al día"
+      isPilatesStudentUnpaidCurrentMonth(student) ? "Renovación Pendiente" : "Al día"
     );
     setFormCodigoQr(student.codigo_qr);
     setFormNotasSalud(student.notas_salud);
@@ -727,14 +830,25 @@ export default function SoloPilatesPage() {
     );
   };
 
-  // --- Handlers: 2-PC Reception & PIN Security ---
+  // --- Handlers: 2-PC Reception, Centro & PIN Security ---
   const handleSaveReceptionSettings = (e: React.FormEvent) => {
     e.preventDefault();
     const updated = savePilatesSecurityConfig({
-      pcAlias: pcAliasInput.trim() || "PC Recepción 1",
+      centro: pcCentroInput,
+      pcAlias: pcAliasInput.trim() || "PC 1",
     });
     setSecurityCfg(updated);
-    showBanner(`Identificador de puesto guardado: ${updated.pcAlias}`);
+    showBanner(`Puesto guardado: ${updated.centro} · ${updated.pcAlias}`);
+  };
+
+  const handleChangePopupScope = (scope: PilatesPopupScope) => {
+    const updated = savePilatesSecurityConfig({ popupScope: scope });
+    setSecurityCfg(updated);
+    showBanner(
+      scope === "this_pc"
+        ? "Notificación discreta en esquina: solo aparecerá cuando se escanee en este ordenador."
+        : `Notificación discreta en esquina: activa para los 2 PCs de ${updated.centro} (nunca del otro centro).`
+    );
   };
 
   const handleToggleReceptionCard = (allow: boolean) => {
@@ -742,9 +856,16 @@ export default function SoloPilatesPage() {
     setSecurityCfg(updated);
     showBanner(
       allow
-        ? "Activado: La ficha grande de bienvenida saltará en los 2 PCs al escanear."
-        : "Modo discreto: La ficha de bienvenida solo se abrirá dentro de Solo Pilates."
+        ? "Activado: La notificación discreta en esquina aparecerá al escanear en este puesto."
+        : "Modo silencioso: Las entradas solo se mostrarán dentro de Solo Pilates."
     );
+  };
+
+  const toggleCuotaSort = () => {
+    setCuotaSortOrder((prev) =>
+      prev === "default" ? "asc" : prev === "asc" ? "desc" : "default"
+    );
+    setVisibleLimit(60);
   };
 
   const handleRequestNotifications = async () => {
@@ -903,8 +1024,14 @@ export default function SoloPilatesPage() {
               />
               <span>
                 {realtimeOnline
-                  ? "2 PCs Sincronizados en Vivo (<150ms)"
+                  ? "Centros Sincronizados en Vivo (<150ms)"
                   : "Sincronización Local Activa"}
+              </span>
+            </span>
+            <span className="inline-flex items-center gap-1.5 rounded-full bg-[var(--color-bg)] border border-[var(--color-border)] px-3 py-1 text-[11px] font-bold text-[var(--color-text-title)]">
+              <MapPin size={12} className="text-teal-500 shrink-0" />
+              <span>
+                {securityCfg.centro} · {securityCfg.pcAlias}
               </span>
             </span>
           </div>
@@ -1016,7 +1143,7 @@ export default function SoloPilatesPage() {
           <div className="flex items-start justify-between gap-3">
             <div>
               <p className="text-[11px] font-bold uppercase tracking-wider text-[var(--color-text-secondary)]">
-                Cuotas y Bonos al Día
+                Cuotas al Día ({currentMonthShort})
               </p>
               <h2 className="mt-1 text-3xl font-extrabold font-[family-name:var(--font-heading)] text-[var(--color-text-title)]">
                 {kpis.cuotasAlDia}
@@ -1027,7 +1154,21 @@ export default function SoloPilatesPage() {
             </div>
           </div>
           <p className="mt-2 text-xs text-[var(--color-text-secondary)]">
-            {kpis.renovacionesPendientes} con renovación pendiente
+            <button
+              type="button"
+              onClick={() => {
+                setActiveTab("alumnos");
+                setStudentFilter("pendientes");
+                setVisibleLimit(60);
+              }}
+              className={`font-bold hover:underline cursor-pointer ${
+                kpis.renovacionesPendientes > 0
+                  ? "text-rose-600 dark:text-rose-400"
+                  : "text-[var(--color-text-secondary)]"
+              }`}
+            >
+              {kpis.renovacionesPendientes} impagos en {currentMonthShort} (no SEPA)
+            </button>
           </p>
         </div>
 
@@ -1068,12 +1209,13 @@ export default function SoloPilatesPage() {
                 <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/15 border border-emerald-500/30 px-2.5 py-0.5 text-[11px] font-extrabold text-emerald-700 dark:text-emerald-300">
                   <span
                     className={`h-2 w-2 rounded-full ${
-                      activeRoomSessions.length > 0 ? "bg-emerald-500 animate-ping" : "bg-slate-400"
+                      filteredActiveRoomSessions.length > 0 ? "bg-emerald-500 animate-ping" : "bg-slate-400"
                     }`}
                   />
                   <span>
-                    {activeRoomSessions.length}{" "}
-                    {activeRoomSessions.length === 1 ? "presente ahora" : "presentes ahora"}
+                    {filteredActiveRoomSessions.length}{" "}
+                    {filteredActiveRoomSessions.length === 1 ? "presente ahora" : "presentes ahora"}
+                    {centerFilter !== "todos" ? ` · ${centerFilter}` : ""}
                   </span>
                 </span>
               </div>
@@ -1094,6 +1236,22 @@ export default function SoloPilatesPage() {
           </div>
 
           <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <div className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--color-border)] bg-[var(--color-bg)] px-2.5 py-1.5">
+              <MapPin size={13} className="text-teal-500 shrink-0" />
+              <select
+                aria-label="Filtrar centro en Control de Sala en Vivo"
+                value={centerFilter}
+                onChange={(e) => setCenterFilter(e.target.value as CenterFilter)}
+                className="bg-transparent text-xs font-bold text-[var(--color-text-title)] outline-none cursor-pointer"
+              >
+                <option value="todos">Todos los centros</option>
+                {PILATES_CENTROS.map((c) => (
+                  <option key={c} value={c}>
+                    {c}
+                  </option>
+                ))}
+              </select>
+            </div>
             <button
               type="button"
               onClick={() => setActiveTab("historial")}
@@ -1107,12 +1265,19 @@ export default function SoloPilatesPage() {
           </div>
         </div>
 
-        {activeRoomSessions.length === 0 ? (
+        {filteredActiveRoomSessions.length === 0 ? (
           <div className="rounded-2xl border border-[var(--color-border)] bg-[var(--color-bg)] px-4 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
             <span className="text-[var(--color-text-secondary)]">
-              No hay alumnos con sesión de 50 minutos activa en este instante. Cuando alguien pase el
-              QR o pulses <strong>Escanear / Entrada</strong> aparecerá aquí con su cuenta atrás de
-              50 minutos.
+              {centerFilter === "todos" ? (
+                <>
+                  No hay alumnos con sesión de 50 minutos activa en este instante. Cuando alguien pase el
+                  QR o pulses <strong>Escanear</strong> aparecerá aquí con su cuenta atrás de 50 minutos.
+                </>
+              ) : (
+                <>
+                  No hay alumnos activos ahora mismo en <strong>{centerFilter}</strong>.
+                </>
+              )}
             </span>
             <span className="font-mono font-bold text-[var(--color-text-title)] whitespace-nowrap">
               Entradas registradas hoy: {kpis.asistenciasHoy}
@@ -1120,10 +1285,11 @@ export default function SoloPilatesPage() {
           </div>
         ) : (
           <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
-            {activeRoomSessions.map((sess) => {
+            {filteredActiveRoomSessions.map((sess) => {
               const { attendance, student, remainingFormatted, progressPct, horaSalidaPrevista } =
                 sess;
               const remainingPct = Math.max(0, Math.min(100, 100 - progressPct));
+              const sessCentro = inferPilatesCentroFromOrigin(attendance.origen_pc, attendance.centro);
               return (
                 <div
                   key={attendance.id}
@@ -1185,9 +1351,12 @@ export default function SoloPilatesPage() {
                         style={{ width: `${remainingPct}%` }}
                       />
                     </div>
-                    <div className="flex items-center justify-between text-[10px] text-[var(--color-text-secondary)]">
-                      <span>{attendance.tipo_plan}</span>
-                      <span className="font-mono font-semibold text-emerald-600 dark:text-emerald-400">
+                    <div className="flex items-center justify-between text-[10px] text-[var(--color-text-secondary)] gap-2">
+                      <span className="truncate">
+                        {sessCentro !== "Sin centro" ? `${sessCentro} · ` : ""}
+                        {attendance.tipo_plan}
+                      </span>
+                      <span className="font-mono font-semibold text-emerald-600 dark:text-emerald-400 shrink-0">
                         Sale auto. {horaSalidaPrevista}
                       </span>
                     </div>
@@ -1355,8 +1524,8 @@ export default function SoloPilatesPage() {
             { id: "alumnos", label: `Alumnos Pilates (${students.length})` },
             { id: "historial", label: `Historial Asistencias (${kpis.asistenciasHoy} hoy)` },
             { id: "facturacion", label: `Cuotas y Facturación (${payments.length})` },
+            { id: "recepcion", label: "Recepción y Centros" },
             { id: "importar", label: "Importar Alumnos (1 Clic)" },
-            { id: "recepcion", label: "Recepción 2 PCs y Clave" },
           ] as Array<{ id: PilatesSubTab; label: string }>
         ).map((tab) => {
           const isSelected = activeTab === tab.id;
@@ -1384,58 +1553,157 @@ export default function SoloPilatesPage() {
       {/* ==================================================================== */}
       {activeTab === "alumnos" && (
         <div className="space-y-4">
-          {/* Barra de búsqueda y filtros */}
-          <div className="rounded-2xl border border-[var(--color-border)] bg-[var(--color-bg-card)] p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-            <form
-              action="/admin/pilates"
-              method="GET"
-              onSubmit={(e) => e.preventDefault()}
-              className="relative flex-1"
-            >
-              <Search
-                size={16}
-                className="absolute left-3.5 top-1/2 -translate-y-1/2 text-[var(--color-text-secondary)]"
-              />
-              <input
-                type="search"
-                name="q"
-                aria-label="Buscar alumno de Pilates por nombre, DNI, teléfono, objetivo médico o código QR"
-                placeholder="Buscar por nombre, DNI, móvil, código PIL-1319 o motivo (Recomendación médica, Embarazada...)"
-                value={searchQuery}
-                onChange={(e) => {
-                  setSearchQuery(e.target.value);
-                  setVisibleLimit(60);
-                }}
-                className="w-full rounded-xl border border-[var(--color-border)] bg-[var(--color-bg)] pl-10 pr-4 py-2.5 text-xs text-[var(--color-text-title)] outline-none focus:border-teal-500"
-              />
-            </form>
-
-            <div className="flex flex-wrap items-center gap-1.5">
-              {(
-                [
-                  { id: "activos", label: `En Alta (${kpis.alumnosActivos})` },
-                  { id: "bajas", label: `Bajas (${bajasCount})` },
-                  { id: "all", label: `Todos (${students.length})` },
-                  { id: "bonos", label: "Bonos" },
-                  { id: "pendientes", label: "Renovación Pendiente" },
-                ] as Array<{ id: StudentFilter; label: string }>
-              ).map((f) => (
-                <button
-                  key={f.id}
-                  type="button"
-                  onClick={() => {
-                    setStudentFilter(f.id);
+          {/* Barra de búsqueda (sin tildes) y filtros avanzados por estado, cuota y pago/IBAN */}
+          <div className="rounded-2xl border border-[var(--color-border)] bg-[var(--color-bg-card)] p-4 space-y-3">
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+              <form
+                action="/admin/pilates"
+                method="GET"
+                onSubmit={(e) => e.preventDefault()}
+                className="relative flex-1"
+              >
+                <Search
+                  size={16}
+                  className="absolute left-3.5 top-1/2 -translate-y-1/2 text-[var(--color-text-secondary)]"
+                />
+                <input
+                  type="search"
+                  name="q"
+                  aria-label="Buscar alumno de Pilates por nombre sin tildes, DNI, teléfono, IBAN o código QR"
+                  placeholder="Buscar sin tildes por nombre, apellidos (ej. Pilar Diaz), DNI, móvil, IBAN o PIL-XXXX..."
+                  value={searchQuery}
+                  onChange={(e) => {
+                    setSearchQuery(e.target.value);
                     setVisibleLimit(60);
                   }}
-                  className={`rounded-xl px-3 py-1.5 text-xs font-bold transition-colors cursor-pointer ${
-                    studentFilter === f.id
-                      ? "bg-teal-600 text-white"
-                      : "bg-[var(--color-bg)] text-[var(--color-text-secondary)] border border-[var(--color-border)] hover:text-[var(--color-text-title)]"
-                  }`}
+                  className="w-full rounded-xl border border-[var(--color-border)] bg-[var(--color-bg)] pl-10 pr-4 py-2.5 text-xs text-[var(--color-text-title)] outline-none focus:border-teal-500"
+                />
+              </form>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                {(
+                  [
+                    { id: "activos", label: `En Alta (${kpis.alumnosActivos})` },
+                    {
+                      id: "pendientes",
+                      label: `Impagados ${currentMonthShort} (${kpis.renovacionesPendientes})`,
+                    },
+                    { id: "bajas", label: `Bajas (${bajasCount})` },
+                    { id: "all", label: `Todos (${students.length})` },
+                  ] as Array<{ id: StudentFilter; label: string }>
+                ).map((f) => (
+                  <button
+                    key={f.id}
+                    type="button"
+                    onClick={() => {
+                      setStudentFilter(f.id);
+                      setVisibleLimit(60);
+                    }}
+                    className={`rounded-xl px-3 py-1.5 text-xs font-bold transition-colors cursor-pointer ${
+                      studentFilter === f.id
+                        ? f.id === "pendientes"
+                          ? "bg-rose-600 text-white"
+                          : "bg-teal-600 text-white"
+                        : f.id === "pendientes" && kpis.renovacionesPendientes > 0
+                        ? "bg-rose-500/12 text-rose-600 dark:text-rose-400 border border-rose-500/35 hover:bg-rose-500/20"
+                        : "bg-[var(--color-bg)] text-[var(--color-text-secondary)] border border-[var(--color-border)] hover:text-[var(--color-text-title)]"
+                    }`}
+                  >
+                    {f.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Segunda fila: Filtro exacto por Cuota, Orden Cuota ↑/↓ y Filtro Método de Pago / IBAN */}
+            <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-[var(--color-border)] text-xs">
+              <div className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--color-border)] bg-[var(--color-bg)] px-2.5 py-1.5">
+                <span className="text-[11px] font-bold text-[var(--color-text-secondary)]">
+                  Cuota:
+                </span>
+                <select
+                  aria-label="Filtrar alumnos por importe de cuota"
+                  value={cuotaFilterValue}
+                  onChange={(e) => {
+                    setCuotaFilterValue(e.target.value);
+                    setVisibleLimit(60);
+                  }}
+                  className="bg-transparent text-xs font-bold text-[var(--color-text-title)] outline-none cursor-pointer"
                 >
-                  {f.label}
+                  <option value="all">Todas las cuotas</option>
+                  {availableCuotas.map((c) => (
+                    <option key={c.amount} value={String(c.amount)}>
+                      {c.amount.toFixed(2)} € ({c.count})
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <button
+                type="button"
+                onClick={toggleCuotaSort}
+                className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-bold transition-colors cursor-pointer ${
+                  cuotaSortOrder !== "default"
+                    ? "border-teal-500/50 bg-teal-500/15 text-teal-700 dark:text-teal-300"
+                    : "border-[var(--color-border)] bg-[var(--color-bg)] text-[var(--color-text-secondary)] hover:text-[var(--color-text-title)]"
+                }`}
+              >
+                {cuotaSortOrder === "asc" ? (
+                  <ArrowUp size={13} />
+                ) : cuotaSortOrder === "desc" ? (
+                  <ArrowDown size={13} />
+                ) : (
+                  <ArrowUpDown size={13} />
+                )}
+                <span>
+                  {cuotaSortOrder === "asc"
+                    ? "Cuota: Menor a Mayor"
+                    : cuotaSortOrder === "desc"
+                    ? "Cuota: Mayor a Menor"
+                    : "Ordenar por Cuota"}
+                </span>
+              </button>
+
+              <div className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--color-border)] bg-[var(--color-bg)] px-2.5 py-1.5">
+                <Landmark size={13} className="text-teal-500 shrink-0" />
+                <select
+                  aria-label="Filtrar alumnos por método de pago o número de cuenta IBAN"
+                  value={metodoIbanFilter}
+                  onChange={(e) => {
+                    setMetodoIbanFilter(e.target.value as MetodoIbanFilter);
+                    setVisibleLimit(60);
+                  }}
+                  className="bg-transparent text-xs font-bold text-[var(--color-text-title)] outline-none cursor-pointer"
+                >
+                  <option value="all">Pago / Cuenta: Todos</option>
+                  <option value="SEPA">Domiciliación SEPA</option>
+                  <option value="TPV">TPV (Tarjeta)</option>
+                  <option value="Efectivo">Efectivo</option>
+                  <option value="Transferencia">Transferencia</option>
+                  <option value="con_iban">Con nº cuenta (IBAN)</option>
+                  <option value="sin_iban">Sin nº cuenta (IBAN)</option>
+                </select>
+              </div>
+
+              {(cuotaFilterValue !== "all" ||
+                cuotaSortOrder !== "default" ||
+                metodoIbanFilter !== "all" ||
+                searchQuery.trim() !== "") && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCuotaFilterValue("all");
+                    setCuotaSortOrder("default");
+                    setMetodoIbanFilter("all");
+                    setSearchQuery("");
+                    setVisibleLimit(60);
+                  }}
+                  className="inline-flex items-center gap-1 rounded-xl border border-[var(--color-border)] bg-[var(--color-bg)] hover:bg-[var(--color-bg-hover)] px-2.5 py-1.5 text-[11px] font-bold text-[var(--color-text-secondary)] hover:text-[var(--color-text-title)] cursor-pointer"
+                >
+                  <X size={12} />
+                  <span>Limpiar filtros</span>
                 </button>
-              ))}
+              )}
             </div>
           </div>
 
@@ -1505,9 +1773,25 @@ export default function SoloPilatesPage() {
                   <thead>
                     <tr className="border-b border-[var(--color-border)] bg-[var(--color-bg)] text-[11px] font-bold uppercase tracking-wider text-[var(--color-text-secondary)]">
                       <th className="py-3.5 pl-4 pr-2">Alumno / Tipo Alumno (Salud)</th>
-                      <th className="py-3.5 px-2">Contacto / DNI</th>
-                      <th className="py-3.5 px-2">Tarifa EZG Pilates</th>
-                      <th className="py-3.5 px-2">Cuota</th>
+                      <th className="py-3.5 px-2">Contacto / DNI / Cuenta</th>
+                      <th className="py-3.5 px-2">Tarifa · Clases ({currentMonthShort})</th>
+                      <th className="py-3.5 px-2">
+                        <button
+                          type="button"
+                          onClick={toggleCuotaSort}
+                          title="Ordenar por importe de cuota"
+                          className="inline-flex items-center gap-1 uppercase tracking-wider hover:text-teal-500 transition-colors cursor-pointer"
+                        >
+                          <span>Cuota</span>
+                          {cuotaSortOrder === "asc" ? (
+                            <ArrowUp size={12} className="text-teal-500" />
+                          ) : cuotaSortOrder === "desc" ? (
+                            <ArrowDown size={12} className="text-teal-500" />
+                          ) : (
+                            <ArrowUpDown size={12} className="opacity-60" />
+                          )}
+                        </button>
+                      </th>
                       <th className="py-3.5 px-2">Socio QR</th>
                       <th className="py-3.5 px-2">Estado / Alta</th>
                       <th className="py-3.5 pl-2 pr-4 text-right whitespace-nowrap">Acciones</th>
@@ -1515,11 +1799,11 @@ export default function SoloPilatesPage() {
                   </thead>
                   <tbody className="divide-y divide-[var(--color-border)] text-xs">
                     {visibleStudents.map((s) => {
-                      const needsRenewal =
-                        s.estado === "Activo" &&
-                        (s.estado_cuota === "Renovación Pendiente" ||
-                          (s.es_bono && (s.sesiones_restantes ?? 0) <= 0));
+                      const isUnpaid = isPilatesStudentUnpaidCurrentMonth(s, currentMonth);
                       const activeSess = activeRoomByStudentId.get(s.id);
+                      const asistenciasMes = monthlyAttendanceMap.get(s.id) || 0;
+                      const clasesPlanMes = getPilatesPlanMonthlyClasses(s.tipo_plan);
+                      const ibanClean = (s.iban || "").replace(/\s+/g, "");
 
                       return (
                         <tr
@@ -1567,7 +1851,7 @@ export default function SoloPilatesPage() {
                               </div>
                             </button>
                           </td>
-                          <td className="py-3 px-2 max-w-[165px]">
+                          <td className="py-3 px-2 max-w-[170px]">
                             <p className="font-mono font-semibold text-[var(--color-text-body)]">
                               {s.dni || "Sin DNI"}
                             </p>
@@ -1579,23 +1863,78 @@ export default function SoloPilatesPage() {
                                 {s.email}
                               </p>
                             )}
+                            {ibanClean && (
+                              <p
+                                title={formatPilatesIbanDisplay(ibanClean)}
+                                className="mt-0.5 inline-flex items-center gap-1 rounded-md bg-sky-500/12 border border-sky-500/30 px-1.5 py-0.5 text-[10px] font-mono font-bold text-sky-700 dark:text-sky-300"
+                              >
+                                <Landmark size={10} className="shrink-0" />
+                                <span>IBAN ••••{ibanClean.slice(-4)}</span>
+                              </p>
+                            )}
                           </td>
-                          <td className="py-3 px-2 max-w-[165px]">
+                          <td className="py-3 px-2 max-w-[180px]">
                             <p className="font-bold text-[var(--color-text-title)] leading-snug break-words">
                               {s.tipo_plan}
                             </p>
-                            <p className="text-[11px] text-[var(--color-text-secondary)] leading-snug">
-                              {s.es_bono
-                                ? `${s.sesiones_restantes ?? 0}/${
-                                    s.sesiones_totales_bono ?? 8
-                                  } sesiones disponibles`
-                                : `Acceso Libre 24h · ${s.metodo_pago}`}
+                            <p className="text-[11px] text-[var(--color-text-secondary)] leading-snug mt-0.5">
+                              {clasesPlanMes !== null ? (
+                                <span
+                                  className={
+                                    asistenciasMes > clasesPlanMes
+                                      ? "font-bold text-teal-600 dark:text-teal-400"
+                                      : ""
+                                  }
+                                >
+                                  {asistenciasMes}/{clasesPlanMes} clases ({currentMonthShort})
+                                  {asistenciasMes > clasesPlanMes ? " · +recup./mes largo" : ""}
+                                </span>
+                              ) : (
+                                <span>
+                                  {asistenciasMes}{" "}
+                                  {asistenciasMes === 1 ? "clase" : "clases"} ({currentMonthShort})
+                                </span>
+                              )}
                             </p>
                           </td>
-                          <td className="py-3 px-2 font-mono font-bold text-[var(--color-text-title)]">
-                            <span className="whitespace-nowrap inline-block">
-                              {s.importe_cuota.toFixed(2)} €
-                            </span>
+                          <td className="py-3 px-2 font-mono">
+                            {isUnpaid ? (
+                              <div className="inline-flex flex-col items-start rounded-xl bg-rose-500/15 border border-rose-500/45 px-2.5 py-1">
+                                <span className="font-extrabold text-rose-600 dark:text-rose-400 whitespace-nowrap">
+                                  {s.importe_cuota.toFixed(2)} €
+                                </span>
+                                <span className="font-sans text-[10px] font-bold text-rose-600 dark:text-rose-400 whitespace-nowrap">
+                                  Impago {currentMonthShort} · {s.metodo_pago}
+                                </span>
+                              </div>
+                            ) : s.estado === "Baja" ? (
+                              <div>
+                                <span className="font-bold text-[var(--color-text-secondary)] whitespace-nowrap inline-block">
+                                  {s.importe_cuota.toFixed(2)} €
+                                </span>
+                                <span className="block font-sans text-[10px] text-[var(--color-text-secondary)]">
+                                  {s.metodo_pago}
+                                </span>
+                              </div>
+                            ) : s.metodo_pago === "SEPA" ? (
+                              <div>
+                                <span className="font-bold text-[var(--color-text-title)] whitespace-nowrap inline-block">
+                                  {s.importe_cuota.toFixed(2)} €
+                                </span>
+                                <span className="block font-sans text-[10px] font-semibold text-[var(--color-text-secondary)] whitespace-nowrap">
+                                  SEPA · Domiciliado
+                                </span>
+                              </div>
+                            ) : (
+                              <div>
+                                <span className="font-bold text-[var(--color-text-title)] whitespace-nowrap inline-block">
+                                  {s.importe_cuota.toFixed(2)} €
+                                </span>
+                                <span className="block font-sans text-[10px] font-semibold text-emerald-600 dark:text-emerald-400 whitespace-nowrap">
+                                  Pagado {currentMonthShort} · {s.metodo_pago}
+                                </span>
+                              </div>
+                            )}
                           </td>
                           <td className="py-3 px-2">
                             <button
@@ -1613,9 +1952,9 @@ export default function SoloPilatesPage() {
                                 <span className="inline-flex items-center rounded-full bg-slate-500/15 border border-slate-500/30 px-2.5 py-0.5 text-[11px] font-bold text-[var(--color-text-secondary)] whitespace-nowrap">
                                   Baja
                                 </span>
-                              ) : needsRenewal ? (
-                                <span className="inline-flex items-center rounded-full bg-amber-500/15 border border-amber-500/35 px-2.5 py-0.5 text-[11px] font-bold text-amber-700 dark:text-amber-300 whitespace-nowrap">
-                                  Renovación
+                              ) : isUnpaid ? (
+                                <span className="inline-flex items-center rounded-full bg-rose-500/15 border border-rose-500/45 px-2.5 py-0.5 text-[11px] font-extrabold text-rose-600 dark:text-rose-400 whitespace-nowrap">
+                                  Impago {currentMonthShort}
                                 </span>
                               ) : (
                                 <span className="inline-flex items-center rounded-full bg-emerald-500/15 border border-emerald-500/35 px-2.5 py-0.5 text-[11px] font-bold text-emerald-700 dark:text-emerald-300 whitespace-nowrap">
@@ -1682,16 +2021,18 @@ export default function SoloPilatesPage() {
               {/* Vista Tarjetas Móvil (< md, 390px Cero Scroll Horizontal) */}
               <div className="md:hidden space-y-3">
                 {visibleStudents.map((s) => {
-                  const needsRenewal =
-                    s.estado === "Activo" &&
-                    (s.estado_cuota === "Renovación Pendiente" ||
-                      (s.es_bono && (s.sesiones_restantes ?? 0) <= 0));
+                  const isUnpaid = isPilatesStudentUnpaidCurrentMonth(s, currentMonth);
                   const activeSess = activeRoomByStudentId.get(s.id);
+                  const asistenciasMes = monthlyAttendanceMap.get(s.id) || 0;
+                  const clasesPlanMes = getPilatesPlanMonthlyClasses(s.tipo_plan);
+                  const ibanClean = (s.iban || "").replace(/\s+/g, "");
 
                   return (
                     <div
                       key={s.id}
-                      className="rounded-2xl border border-[var(--color-border)] bg-[var(--color-bg-card)] p-4 space-y-3 shadow-sm"
+                      className={`rounded-2xl border bg-[var(--color-bg-card)] p-4 space-y-3 shadow-sm ${
+                        isUnpaid ? "border-rose-500/45" : "border-[var(--color-border)]"
+                      }`}
                     >
                       <button
                         type="button"
@@ -1726,6 +2067,12 @@ export default function SoloPilatesPage() {
                                 <span>En sala ({activeSess.remainingFormatted})</span>
                               </span>
                             )}
+                            {ibanClean && (
+                              <span className="inline-flex items-center gap-1 rounded-lg bg-sky-500/12 border border-sky-500/30 px-2 py-0.5 text-[10px] font-mono font-bold text-sky-700 dark:text-sky-300">
+                                <Landmark size={10} />
+                                <span>IBAN ••••{ibanClean.slice(-4)}</span>
+                              </span>
+                            )}
                             {s.notas_salud && (
                               <span className="inline-flex items-center rounded-lg bg-teal-500/12 border border-teal-500/25 px-2 py-0.5 text-[10px] font-bold text-teal-700 dark:text-teal-300 leading-snug break-words">
                                 {s.notas_salud}
@@ -1734,9 +2081,18 @@ export default function SoloPilatesPage() {
                           </div>
                           <p className="text-xs font-semibold text-teal-600 dark:text-teal-400 leading-snug break-words mt-1">
                             {s.tipo_plan} ·{" "}
-                            <span className="whitespace-nowrap inline-block">
-                              {s.importe_cuota.toFixed(2)} €
+                            <span
+                              className={`whitespace-nowrap inline-block font-mono ${
+                                isUnpaid ? "text-rose-600 dark:text-rose-400 font-extrabold" : ""
+                              }`}
+                            >
+                              {s.importe_cuota.toFixed(2)} € ({s.metodo_pago})
                             </span>
+                          </p>
+                          <p className="text-[11px] text-[var(--color-text-secondary)] mt-0.5">
+                            {clasesPlanMes !== null
+                              ? `${asistenciasMes}/${clasesPlanMes} clases (${currentMonthShort})`
+                              : `${asistenciasMes} clases (${currentMonthShort})`}
                           </p>
                         </div>
                       </button>
@@ -1749,15 +2105,15 @@ export default function SoloPilatesPage() {
                           className={`rounded-full px-2.5 py-0.5 text-[11px] font-bold ${
                             s.estado === "Baja"
                               ? "bg-slate-500/15 text-[var(--color-text-secondary)]"
-                              : needsRenewal
-                              ? "bg-amber-500/15 text-amber-700 dark:text-amber-300"
+                              : isUnpaid
+                              ? "bg-rose-500/15 text-rose-600 dark:text-rose-400 font-extrabold"
                               : "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
                           }`}
                         >
                           {s.estado === "Baja"
                             ? `Baja${s.fecha_baja ? ` (${s.fecha_baja})` : ""}`
-                            : needsRenewal
-                            ? "Renovación Pendiente"
+                            : isUnpaid
+                            ? `Impago ${currentMonthShort}`
                             : "Alta · Al día"}
                         </span>
                       </div>
@@ -1871,7 +2227,7 @@ export default function SoloPilatesPage() {
               </div>
             </div>
 
-            {/* Filtros de fecha (Hoy, Ayer, Últimos 7 días, Todas, Fecha exacta) + Buscador */}
+            {/* Filtros de fecha (Hoy, Ayer, Últimos 7 días, Todas, Fecha exacta) + Selector Centro + Buscador sin tildes */}
             <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 pt-2 border-t border-[var(--color-border)]">
               <div className="flex flex-wrap items-center gap-1.5">
                 {(
@@ -1906,6 +2262,23 @@ export default function SoloPilatesPage() {
                     className="rounded-xl border border-teal-500/40 bg-[var(--color-bg)] px-3 py-1.5 text-xs font-mono font-bold text-[var(--color-text-title)] outline-none focus:border-teal-500"
                   />
                 )}
+
+                <div className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--color-border)] bg-[var(--color-bg)] px-2.5 py-1.5">
+                  <MapPin size={13} className="text-teal-500 shrink-0" />
+                  <select
+                    aria-label="Filtrar historial por centro (Paseo Castilla o Plaza El Tejar)"
+                    value={centerFilter}
+                    onChange={(e) => setCenterFilter(e.target.value as CenterFilter)}
+                    className="bg-transparent text-xs font-bold text-[var(--color-text-title)] outline-none cursor-pointer"
+                  >
+                    <option value="todos">Todos los centros</option>
+                    {PILATES_CENTROS.map((c) => (
+                      <option key={c} value={c}>
+                        {c}
+                      </option>
+                    ))}
+                  </select>
+                </div>
               </div>
 
               <div className="relative flex-1 max-w-md">
@@ -1915,8 +2288,8 @@ export default function SoloPilatesPage() {
                 />
                 <input
                   type="search"
-                  aria-label="Buscar en el historial de asistencias por nombre o código QR"
-                  placeholder="Buscar si vino un alumno (ej. Pepita), DNI o PIL-XXXX..."
+                  aria-label="Buscar en el historial de asistencias por nombre sin tildes o código QR"
+                  placeholder="Buscar alumno sin tildes (ej. Pilar Diaz), centro o PIL-XXXX..."
                   value={historySearchQuery}
                   onChange={(e) => setHistorySearchQuery(e.target.value)}
                   className="w-full rounded-xl border border-[var(--color-border)] bg-[var(--color-bg)] pl-9 pr-3.5 py-2 text-xs text-[var(--color-text-title)] outline-none focus:border-teal-500"
@@ -1948,9 +2321,9 @@ export default function SoloPilatesPage() {
                       <th className="py-3.5 px-4">Fecha / Hora Entrada</th>
                       <th className="py-3.5 px-3">Alumno Pilates</th>
                       <th className="py-3.5 px-3">Socio QR</th>
-                      <th className="py-3.5 px-3">Plan / Saldo tras entrada</th>
+                      <th className="py-3.5 px-3">Plan / Clases Mes</th>
                       <th className="py-3.5 px-3">Estado Sesión (50 min)</th>
-                      <th className="py-3.5 px-4 text-right">Mostrador</th>
+                      <th className="py-3.5 px-4 text-right">Centro / Mostrador</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[var(--color-border)] text-xs">
@@ -1970,6 +2343,9 @@ export default function SoloPilatesPage() {
                               entryMs + PILATES_SESSION_DURATION_MINUTES * 60 * 1000
                             ).toLocaleTimeString("es-ES", { hour: "2-digit", minute: "2-digit" })
                           : "—");
+                      const attCentro = inferPilatesCentroFromOrigin(att.origen_pc, att.centro);
+                      const attPlanClasses = getPilatesPlanMonthlyClasses(att.tipo_plan);
+                      const attMonthShort = formatPilatesMonthShort(att.periodo_mes);
 
                       return (
                         <tr key={att.id} className="hover:bg-[var(--color-bg-hover)]/50">
@@ -1992,9 +2368,11 @@ export default function SoloPilatesPage() {
                               {att.tipo_plan}
                             </p>
                             <p className="text-[11px] text-[var(--color-text-secondary)]">
-                              {typeof att.sesiones_restantes_tras_entrada === "number"
-                                ? `${att.sesiones_restantes_tras_entrada} sesiones restantes tras entrada`
-                                : "Acceso mensual"}
+                              {typeof att.clases_mes_tras_entrada === "number"
+                                ? attPlanClasses
+                                  ? `Clase ${att.clases_mes_tras_entrada}/${attPlanClasses} (${attMonthShort})`
+                                  : `Clase nº ${att.clases_mes_tras_entrada} (${attMonthShort})`
+                                : `Asistencia mes ${attMonthShort}`}
                             </p>
                           </td>
                           <td className="py-3 px-3">
@@ -2010,8 +2388,24 @@ export default function SoloPilatesPage() {
                               </span>
                             )}
                           </td>
-                          <td className="py-3 px-4 text-right text-[11px] text-[var(--color-text-secondary)]">
-                            {att.origen_pc}
+                          <td className="py-3 px-4 text-right">
+                            <div className="inline-flex flex-col items-end gap-0.5">
+                              {attCentro !== "Sin centro" && (
+                                <span
+                                  className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-extrabold whitespace-nowrap ${
+                                    attCentro === "Paseo Castilla"
+                                      ? "bg-teal-500/15 text-teal-700 dark:text-teal-300 border border-teal-500/30"
+                                      : "bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 border border-indigo-500/30"
+                                  }`}
+                                >
+                                  <MapPin size={10} />
+                                  <span>{attCentro}</span>
+                                </span>
+                              )}
+                              <span className="text-[11px] text-[var(--color-text-secondary)]">
+                                {att.origen_pc}
+                              </span>
+                            </div>
                           </td>
                         </tr>
                       );
@@ -2163,38 +2557,49 @@ export default function SoloPilatesPage() {
             </div>
           </div>
 
-          {/* Bandeja rápida de alumnos con renovación pendiente */}
+          {/* Bandeja rápida de alumnos con cuota impagada del mes (NO-SEPA desde día 1) */}
           {pendingRenewalStudents.length > 0 && (
-            <div className="rounded-2xl border border-amber-500/35 bg-amber-500/10 p-4 space-y-3">
-              <div className="flex items-center gap-2 text-xs font-extrabold uppercase tracking-wider text-amber-700 dark:text-amber-300">
-                <AlertCircle size={16} />
-                <span>
-                  Renovaciones Pendientes en Solo Pilates ({pendingRenewalStudents.length})
+            <div className="rounded-2xl border border-rose-500/35 bg-rose-500/10 p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-extrabold uppercase tracking-wider text-rose-700 dark:text-rose-300">
+                <span className="inline-flex items-center gap-2">
+                  <AlertCircle size={16} />
+                  <span>
+                    Cuotas Impagadas {currentMonthShort} — No SEPA ({pendingRenewalStudents.length})
+                  </span>
                 </span>
+                {pendingRenewalStudents.length > 12 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveTab("alumnos");
+                      setStudentFilter("pendientes");
+                    }}
+                    className="text-[11px] font-bold underline cursor-pointer"
+                  >
+                    Ver todos en Alumnos Pilates →
+                  </button>
+                )}
               </div>
               <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
-                {pendingRenewalStudents.map((st) => (
+                {pendingRenewalStudents.slice(0, 12).map((st) => (
                   <div
                     key={st.id}
-                    className="rounded-xl border border-[var(--color-border)] bg-[var(--color-bg-card)] p-3 flex items-center justify-between gap-3"
+                    className="rounded-xl border border-rose-500/25 bg-[var(--color-bg-card)] p-3 flex items-center justify-between gap-3"
                   >
                     <div className="min-w-0">
                       <p className="text-xs font-bold text-[var(--color-text-title)] leading-snug break-words">
                         {st.nombre_completo}
                       </p>
-                      <p className="text-[11px] text-[var(--color-text-secondary)]">
-                        {st.tipo_plan} ·{" "}
-                        {st.es_bono
-                          ? `${st.sesiones_restantes ?? 0} sesiones restantes`
-                          : "Mensualidad pendiente"}
+                      <p className="text-[11px] text-rose-600 dark:text-rose-400 font-semibold">
+                        {st.tipo_plan} · {st.importe_cuota.toFixed(2)} € ({st.metodo_pago})
                       </p>
                     </div>
                     <button
                       type="button"
                       onClick={() => openCobroModal(st)}
-                      className="rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-extrabold px-3 py-1.5 text-xs shrink-0 cursor-pointer"
+                      className="rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-extrabold px-3 py-1.5 text-xs shrink-0 cursor-pointer"
                     >
-                      Renovar 1 Clic
+                      Cobrar 1 Clic
                     </button>
                   </div>
                 ))}
@@ -2500,10 +2905,10 @@ export default function SoloPilatesPage() {
             <div className="flex items-start justify-between gap-3">
               <div>
                 <span className="text-[11px] font-bold uppercase tracking-wider text-teal-600 dark:text-teal-400">
-                  Mostrador Doble · Tiempo Real
+                  Centros Paseo Castilla y Plaza El Tejar · Tiempo Real
                 </span>
                 <h2 className="text-lg font-extrabold text-[var(--color-text-title)] mt-0.5">
-                  Sincronización Simultánea en 2 PCs (&lt;150ms)
+                  Configuración de Centro y Notificaciones Discretas
                 </h2>
               </div>
               <MonitorSmartphone size={22} className="text-teal-500 shrink-0" />
@@ -2512,7 +2917,7 @@ export default function SoloPilatesPage() {
             <div className="rounded-2xl border border-[var(--color-border)] bg-[var(--color-bg)] p-4 space-y-3 text-xs">
               <div className="flex items-center justify-between gap-2">
                 <span className="font-bold text-[var(--color-text-title)]">
-                  Canal Supabase Realtime Broadcast:
+                  Sincronización de Historial y Sala en Vivo:
                 </span>
                 <span
                   className={`font-mono font-bold px-2.5 py-0.5 rounded-full ${
@@ -2525,10 +2930,11 @@ export default function SoloPilatesPage() {
                 </span>
               </div>
               <p className="text-[var(--color-text-secondary)] leading-relaxed">
-                Cuando el lector QR USB conectado al <strong>PC 1</strong> lee la tarjeta de un
-                alumno de Pilates, la ficha con fotografía grande se abre al instante tanto en el{" "}
-                <strong>PC 1</strong> como en el <strong>PC 2</strong> de recepción sin duplicar
-                asistencias.
+                El <strong>Control de Sala en Vivo</strong> y el <strong>Historial</strong> se
+                actualizan automáticamente entre <strong>Paseo Castilla</strong> y{" "}
+                <strong>Plaza El Tejar</strong> (filtrables por centro), pero el{" "}
+                <strong>aviso discreto en esquina</strong> nunca salta desde el otro centro ni
+                interrumpe tu trabajo.
               </p>
 
               <div className="flex flex-wrap items-center gap-2 pt-1">
@@ -2552,7 +2958,7 @@ export default function SoloPilatesPage() {
                     className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--color-border)] bg-[var(--color-bg-card)] hover:bg-[var(--color-bg-hover)] text-[var(--color-text-title)] font-bold px-3.5 py-2 text-xs cursor-pointer"
                   >
                     <RefreshCw size={14} className="text-emerald-500" />
-                    <span>Emitir Prueba a los 2 PCs</span>
+                    <span>Probar Aviso Discreto Aquí</span>
                   </button>
                 )}
               </div>
@@ -2564,28 +2970,78 @@ export default function SoloPilatesPage() {
               onSubmit={handleSaveReceptionSettings}
               className="space-y-3"
             >
-              <fieldset className="space-y-2">
+              <fieldset className="space-y-2.5">
                 <legend className="text-xs font-bold uppercase tracking-wider text-[var(--color-text-secondary)]">
-                  Nombre identificativo de este ordenador
+                  Centro y nombre identificativo de este ordenador
                 </legend>
-                <div className="flex gap-2">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <select
+                    aria-label="Seleccionar centro de este ordenador"
+                    name="pc_centro"
+                    value={pcCentroInput}
+                    onChange={(e) => setPcCentroInput(e.target.value as PilatesCentro)}
+                    className="rounded-xl border border-[var(--color-border)] bg-[var(--color-bg)] px-3.5 py-2 text-xs font-bold text-[var(--color-text-title)] outline-none focus:border-teal-500 cursor-pointer"
+                  >
+                    {PILATES_CENTROS.map((c) => (
+                      <option key={c} value={c}>
+                        {c}
+                      </option>
+                    ))}
+                  </select>
                   <input
                     type="text"
                     name="pc_alias"
                     value={pcAliasInput}
                     onChange={(e) => setPcAliasInput(e.target.value)}
-                    placeholder="Ej: PC Recepción 1 (Lector USB)"
-                    className="flex-1 rounded-xl border border-[var(--color-border)] bg-[var(--color-bg)] px-3.5 py-2 text-xs text-[var(--color-text-title)] outline-none focus:border-teal-500"
+                    placeholder="Ej: PC 1 (Lector USB)"
+                    className="rounded-xl border border-[var(--color-border)] bg-[var(--color-bg)] px-3.5 py-2 text-xs text-[var(--color-text-title)] outline-none focus:border-teal-500"
                   />
-                  <button
-                    type="submit"
-                    className="rounded-xl bg-[var(--color-bg)] hover:bg-[var(--color-bg-hover)] border border-[var(--color-border)] px-4 py-2 text-xs font-bold text-[var(--color-text-title)] cursor-pointer"
-                  >
-                    Guardar Puesto
-                  </button>
                 </div>
+                <button
+                  type="submit"
+                  className="rounded-xl bg-teal-600 hover:bg-teal-500 text-white px-4 py-2 text-xs font-bold cursor-pointer"
+                >
+                  Guardar Centro y Puesto
+                </button>
               </fieldset>
             </form>
+
+            {/* Alcance del aviso discreto en esquina */}
+            <div className="rounded-2xl border border-[var(--color-border)] bg-[var(--color-bg)] p-3.5 space-y-2.5">
+              <p className="text-xs font-bold text-[var(--color-text-title)]">
+                Dónde salta la notificación discreta en esquina:
+              </p>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => handleChangePopupScope("this_pc")}
+                  className={`rounded-xl border px-3 py-2 text-left text-xs transition-colors cursor-pointer ${
+                    securityCfg.popupScope === "this_pc"
+                      ? "border-teal-500 bg-teal-500/15 text-teal-700 dark:text-teal-300 font-bold"
+                      : "border-[var(--color-border)] bg-[var(--color-bg-card)] text-[var(--color-text-secondary)] hover:text-[var(--color-text-title)]"
+                  }`}
+                >
+                  <span className="block">Solo en este ordenador</span>
+                  <span className="block text-[10px] opacity-80 font-normal mt-0.5">
+                    Recomendado · solo cuando escanean aquí
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleChangePopupScope("same_center")}
+                  className={`rounded-xl border px-3 py-2 text-left text-xs transition-colors cursor-pointer ${
+                    securityCfg.popupScope === "same_center"
+                      ? "border-teal-500 bg-teal-500/15 text-teal-700 dark:text-teal-300 font-bold"
+                      : "border-[var(--color-border)] bg-[var(--color-bg-card)] text-[var(--color-text-secondary)] hover:text-[var(--color-text-title)]"
+                  }`}
+                >
+                  <span className="block">Los 2 PCs de {securityCfg.centro}</span>
+                  <span className="block text-[10px] opacity-80 font-normal mt-0.5">
+                    Nunca muestra avisos del otro centro
+                  </span>
+                </button>
+              </div>
+            </div>
 
             <label className="flex items-start gap-3 rounded-2xl border border-[var(--color-border)] bg-[var(--color-bg)] p-3.5 cursor-pointer">
               <input
@@ -2597,10 +3053,10 @@ export default function SoloPilatesPage() {
               />
               <span className="text-xs leading-relaxed text-[var(--color-text-body)]">
                 <strong className="block text-[var(--color-text-title)]">
-                  Mostrar Ficha Grande de Bienvenida en Recepción General
+                  Activar Notificación Discreta en Esquina al Escanear
                 </strong>
-                Permite que al escanear el QR aparezca la foto y estado del bono en pantalla en
-                los 2 PCs aunque el módulo privado de Enrique siga bloqueado con PIN.
+                Muestra una tarjeta compacta no bloqueante en la esquina inferior derecha (sin
+                interrumpir tu pantalla ni bloquear clics).
               </span>
             </label>
           </div>
@@ -2982,7 +3438,7 @@ export default function SoloPilatesPage() {
                   htmlFor="pil_sesiones"
                   className="block text-[11px] font-bold uppercase text-[var(--color-text-secondary)] mb-1"
                 >
-                  Sesiones Disponibles
+                  Clases Mensuales del Plan
                 </label>
                 <input
                   id="pil_sesiones"
@@ -3023,7 +3479,7 @@ export default function SoloPilatesPage() {
                 htmlFor="pil_estado_cuota"
                 className="block text-[11px] font-bold uppercase text-[var(--color-text-secondary)] mb-1"
               >
-                Situación de Cuota
+                Situación de Cuota ({currentMonthShort})
               </label>
               <select
                 id="pil_estado_cuota"
@@ -3041,9 +3497,28 @@ export default function SoloPilatesPage() {
                 className="w-full rounded-xl border border-[var(--color-border)] bg-[var(--color-bg)] px-3.5 py-2.5 text-xs font-bold text-[var(--color-text-title)] outline-none focus:border-teal-500"
               >
                 <option value="Al día">Al día</option>
-                <option value="Renovación Pendiente">Renovación Pendiente</option>
+                <option value="Renovación Pendiente">Impago / Pendiente</option>
                 <option value="Baja">Baja Temporal / Inactivo</option>
               </select>
+            </div>
+
+            <div className="sm:col-span-3">
+              <label
+                htmlFor="pil_iban"
+                className="block text-[11px] font-bold uppercase text-[var(--color-text-secondary)] mb-1"
+              >
+                Número de Cuenta Bancaria (IBAN · Remesas SEPA)
+              </label>
+              <input
+                id="pil_iban"
+                name="iban"
+                type="text"
+                data-ignore-scanner="true"
+                value={formIban}
+                onChange={(e) => setFormIban(e.target.value.toUpperCase())}
+                placeholder="ES00 0000 0000 00 0000000000"
+                className="w-full rounded-xl border border-[var(--color-border)] bg-[var(--color-bg)] px-3.5 py-2.5 text-xs font-mono tracking-wide text-[var(--color-text-title)] outline-none focus:border-teal-500"
+              />
             </div>
 
             <div className="sm:col-span-3">
@@ -3314,7 +3789,7 @@ export default function SoloPilatesPage() {
                   htmlFor="cobro_sesiones_extra"
                   className="block text-[11px] font-bold uppercase text-[var(--color-text-secondary)] mb-1"
                 >
-                  Sesiones a sumar al bono
+                  Clases mensuales del plan (actualiza tarifa, no suma)
                 </label>
                 <input
                   id="cobro_sesiones_extra"

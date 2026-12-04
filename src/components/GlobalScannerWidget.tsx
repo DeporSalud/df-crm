@@ -26,10 +26,11 @@ import PilatesWelcomeModal from "@/components/PilatesWelcomeModal";
 import { HardwareScannerDebouncer } from "@/lib/scannerDebounce";
 import { evaluateReceptionAccess, dispatchAccessDenied, getCheckInPlanSummary } from "@/lib/accessControlService";
 import { playSawtoothAlarm, playSuccessChime } from "@/lib/soundUtils";
-import { publishSyncEvent, subscribeSyncEvent } from "@/lib/syncEventBus";
+import { publishSyncEvent, subscribeSyncEvent, getClientInstanceId } from "@/lib/syncEventBus";
 import {
   PilatesCheckInEvent,
   findPilatesStudentByCode,
+  getPilatesDeviceId,
   getPilatesSecurityConfig,
   initPilatesCrossPcSync,
   isExplicitPilatesCode,
@@ -95,8 +96,8 @@ export default function GlobalScannerWidget() {
   // Hardware Scanner Debouncer (>= 2.5s) (R1.3)
   const debouncerRef = useRef(new HardwareScannerDebouncer(2500));
 
-  // Modal de Bienvenida Exclusivo Solo Pilates (sincronizado <150ms en los 2 PCs de recepción)
-  const [pilatesWelcomeEvent, setPilatesWelcomeEvent] = useState<PilatesCheckInEvent | null>(null);
+  // Notificaciones discretas en esquina Solo Pilates (no bloqueantes, filtradas por PC/centro)
+  const [pilatesToasts, setPilatesToasts] = useState<PilatesCheckInEvent[]>([]);
 
   useEffect(() => {
     initPilatesCrossPcSync();
@@ -104,15 +105,31 @@ export default function GlobalScannerWidget() {
     const unsubPilatesCheckin = subscribeSyncEvent("df_pilates_checkin", (detail: PilatesCheckInEvent) => {
       if (!detail || !detail.studentId) return;
       const cfg = getPilatesSecurityConfig();
+      const myDeviceId = getPilatesDeviceId();
+      const myInstanceId = getClientInstanceId();
       const onPilatesRoute =
         typeof window !== "undefined" && window.location.pathname.startsWith("/admin/pilates");
 
-      if (cfg.allowReceptionWelcomeCard || onPilatesRoute) {
-        setPilatesWelcomeEvent(detail);
-      }
+      // Regla acordada con Enrique (04/12/2026):
+      // El historial y Control de Sala en Vivo se actualizan en todos los ordenadores,
+      // pero la notificación discreta en esquina SOLO salta en el PC donde se escaneó
+      // (o en los 2 PCs del mismo centro si está activado "same_center"), jamás desde el otro centro.
+      const isFromThisPc =
+        !detail.senderDeviceId ||
+        detail.senderDeviceId === myDeviceId ||
+        detail.senderInstanceId === myInstanceId;
+      const isFromSameCenter = Boolean(detail.centro && detail.centro === cfg.centro);
+      const matchesPopupScope =
+        isFromThisPc || (cfg.popupScope === "same_center" && isFromSameCenter);
 
-      // Aviso nativo en segundo plano si la recepcionista está en Excel/Word/WhatsApp
-      triggerPilatesDesktopNotification(detail);
+      if ((cfg.allowReceptionWelcomeCard || onPilatesRoute) && matchesPopupScope) {
+        setPilatesToasts((prev) => {
+          const filtered = prev.filter((item) => item.eventUid !== detail.eventUid);
+          return [detail, ...filtered].slice(0, 3);
+        });
+        // Aviso nativo en segundo plano solo en el puesto que corresponde
+        triggerPilatesDesktopNotification(detail);
+      }
 
       const pilEvt: ScanEntranceEvent = {
         id: detail.eventUid || "pil_scan_" + Date.now(),
@@ -124,7 +141,7 @@ export default function GlobalScannerWidget() {
         hora: detail.horaEntrada,
         fecha: detail.fechaCorta,
         status: "success",
-        mensaje: `✓ Acceso Libre 24h · ${detail.mensajeEstado}`,
+        mensaje: `✓ ${detail.centro || detail.origenPc} · ${detail.mensajeEstado}`,
         nfcToken: detail.codigoQr,
       };
       setRecentEntrances((prev) => {
@@ -134,12 +151,9 @@ export default function GlobalScannerWidget() {
     });
 
     const unsubPilatesClose = subscribeSyncEvent("df_pilates_checkin_close", (detail: any) => {
-      setPilatesWelcomeEvent((current) => {
-        if (!current) return null;
-        if (detail?.eventUid && current.eventUid !== detail.eventUid) {
-          return current;
-        }
-        return null;
+      setPilatesToasts((current) => {
+        if (!detail?.eventUid) return [];
+        return current.filter((item) => item.eventUid !== detail.eventUid);
       });
     });
 
@@ -149,14 +163,8 @@ export default function GlobalScannerWidget() {
     };
   }, []);
 
-  const handleClosePilatesWelcome = useCallback(() => {
-    setPilatesWelcomeEvent((current) => {
-      const closingUid = current?.eventUid;
-      if (closingUid) {
-        publishSyncEvent("df_pilates_checkin_close", { eventUid: closingUid, ts: Date.now() });
-      }
-      return null;
-    });
+  const handleDismissPilatesToast = useCallback((eventUid: string) => {
+    setPilatesToasts((current) => current.filter((item) => item.eventUid !== eventUid));
   }, []);
 
   // Sync df_checkin_denied, df_checkin_denied_close, and auto-repaired df_checkin_success across windows
@@ -864,10 +872,10 @@ export default function GlobalScannerWidget() {
         onClose={() => setIsHistoricoModalOpen(false)}
       />
 
-      {/* Ficha Grande de Bienvenida 24h • Solo Pilates (Sincronizada en los 2 PCs) */}
+      {/* Notificación discreta en esquina inferior derecha • Solo Pilates (No bloqueante) */}
       <PilatesWelcomeModal
-        event={pilatesWelcomeEvent}
-        onClose={handleClosePilatesWelcome}
+        events={pilatesToasts}
+        onDismiss={handleDismissPilatesToast}
       />
 
       {/* Pantalla Completa de Alerta Roja Parpadeante de Acceso Denegado (R1.2, R4) */}

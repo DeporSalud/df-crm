@@ -43,7 +43,12 @@ const STORAGE_KEYS = {
   PAYMENTS: "df_pilates_payments_v1",
   SECURITY: "df_pilates_security_v1",
   SESSION_UNLOCKED: "df_pilates_unlocked_v1",
+  DEVICE_ID: "df_pilates_device_id_v1",
 } as const;
+
+export type PilatesCentro = "Paseo Castilla" | "Plaza El Tejar";
+export const PILATES_CENTROS: PilatesCentro[] = ["Paseo Castilla", "Plaza El Tejar"];
+export type PilatesPopupScope = "this_pc" | "same_center";
 
 export type PilatesPlanType =
   | "Suelo · 4 Clases (Mañana)"
@@ -407,8 +412,10 @@ export interface PilatesAttendance {
   periodo_mes: string; // YYYY-MM
   tipo_plan: string;
   sesiones_restantes_tras_entrada: number | null;
+  clases_mes_tras_entrada?: number;
   aviso_renovacion: boolean;
   origen_pc: string;
+  centro?: PilatesCentro;
   salida_anticipada?: boolean;
   hora_salida_prevista?: string; // HH:MM (entrada + 50 min)
 }
@@ -445,7 +452,9 @@ export interface PilatesPayment {
 export interface PilatesSecurityConfig {
   masterPin: string;
   allowReceptionWelcomeCard: boolean;
+  centro: PilatesCentro;
   pcAlias: string;
+  popupScope: PilatesPopupScope;
   updatedAt: string;
 }
 
@@ -459,13 +468,20 @@ export interface PilatesCheckInEvent {
   esBono: boolean;
   sesionesRestantes: number | null;
   sesionesTotalesBono: number | null;
+  clasesPlanMes: number | null;
   estadoCuota: PilatesEstadoCuota;
+  metodoPago: PilatesMetodoPago;
+  importeCuota: number;
+  esImpagoMes: boolean;
   requiereAvisoAmable: boolean;
   mensajeEstado: string;
   asistenciasMes: number;
   horaEntrada: string;
   fechaCorta: string;
   origenPc: string;
+  centro: PilatesCentro;
+  senderInstanceId?: string;
+  senderDeviceId?: string;
   timestamp: number;
 }
 
@@ -558,12 +574,157 @@ export function getTodayISO(): string {
   return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
 }
 
-function normalizeStr(val?: string | null): string {
+export function normalizePilatesText(val?: string | null): string {
   return String(val || "")
     .trim()
     .toLowerCase()
     .normalize("NFD")
     .replace(/[\u0300-\u036f]/g, "");
+}
+
+function normalizeStr(val?: string | null): string {
+  return normalizePilatesText(val);
+}
+
+/**
+ * Búsqueda insensible a tildes/acentos y multipalabra (ej. "pilar diaz" encuentra "Pilar Díaz Gómez").
+ */
+export function matchesPilatesSearch(
+  haystacks: Array<string | number | null | undefined>,
+  query: string
+): boolean {
+  const normQuery = normalizePilatesText(query);
+  if (!normQuery) return true;
+  const combined = haystacks
+    .map((v) => normalizePilatesText(v == null ? "" : String(v)))
+    .filter(Boolean)
+    .join(" ");
+  if (!combined) return false;
+  const tokens = normQuery.split(/\s+/).filter(Boolean);
+  return tokens.every((tok) => combined.includes(tok));
+}
+
+const MONTH_SHORT_ES = [
+  "Ene",
+  "Feb",
+  "Mar",
+  "Abr",
+  "May",
+  "Jun",
+  "Jul",
+  "Ago",
+  "Sep",
+  "Oct",
+  "Nov",
+  "Dic",
+];
+
+export function formatPilatesMonthShort(yearMonth?: string): string {
+  const ym = yearMonth || getCurrentYearMonth();
+  const parts = ym.split("-");
+  const mIdx = parseInt(parts[1] || "1", 10) - 1;
+  return MONTH_SHORT_ES[mIdx] || ym;
+}
+
+/**
+ * Devuelve las sesiones mensuales incluidas de una tarifa oficial de Pilates (4, 8, 12, 16, 1 o null).
+ * Fuente canónica para evitar acumuladores inflados (ej. 14 en lugar de 8).
+ */
+export function getPilatesPlanMonthlyClasses(planId?: PilatesPlanType | string | null): number | null {
+  if (!planId) return null;
+  const preset = PILATES_PLAN_PRESETS.find((p) => p.id === planId);
+  if (preset) return preset.sesionesIncluidas;
+  const match = String(planId).match(/\b(\d+)\s*(?:clases?|sesiones?)\b/i);
+  if (match) {
+    const n = parseInt(match[1], 10);
+    if (!isNaN(n) && n > 0) return n;
+  }
+  return null;
+}
+
+/**
+ * Cuenta cuántas asistencias ha registrado un alumno dentro de un mes natural concreto (YYYY-MM).
+ * El día 1 de cada mes natural este recuento vuelve automáticamente a 0.
+ */
+export function getPilatesMonthlyAttendanceCount(
+  studentId: string,
+  attendances?: PilatesAttendance[],
+  yearMonth: string = getCurrentYearMonth()
+): number {
+  const list = attendances ?? getPilatesAttendances();
+  let count = 0;
+  for (const a of list) {
+    if (a.alumno_id === studentId && a.periodo_mes === yearMonth) count++;
+  }
+  return count;
+}
+
+/**
+ * Mapa O(n) de asistencias del mes natural por alumno_id para render fluido de 1.300+ alumnos.
+ */
+export function getPilatesMonthlyAttendanceMap(
+  attendances: PilatesAttendance[],
+  yearMonth: string = getCurrentYearMonth()
+): Map<string, number> {
+  const map = new Map<string, number>();
+  for (const a of attendances) {
+    if (a.periodo_mes === yearMonth) {
+      map.set(a.alumno_id, (map.get(a.alumno_id) || 0) + 1);
+    }
+  }
+  return map;
+}
+
+/**
+ * Regla acordada con Enrique (04/12/2026):
+ * Desde el día 1 de cada mes, todo alumno Activo con método NO-SEPA (TPV, Efectivo, Transferencia)
+ * cuya cuota del mes natural en curso aún no esté abonada se marca en ROJO como impago.
+ * Los alumnos domiciliados por SEPA se mantienen al día (en neutro/blanco) salvo marca manual de pendiente.
+ */
+export function isPilatesStudentUnpaidCurrentMonth(
+  student: PilatesStudent,
+  currentMonth: string = getCurrentYearMonth()
+): boolean {
+  if (!student || student.estado === "Baja") return false;
+  if (student.metodo_pago === "SEPA") {
+    return student.estado_cuota === "Renovación Pendiente";
+  }
+  if (student.estado_cuota === "Renovación Pendiente") return true;
+  if (!student.ultimo_mes_pagado) return true;
+  return student.ultimo_mes_pagado < currentMonth;
+}
+
+export function inferPilatesCentroFromOrigin(
+  originPc?: string | null,
+  explicitCentro?: string | null
+): PilatesCentro | "Sin centro" {
+  const exp = normalizePilatesText(explicitCentro);
+  if (exp.includes("tejar")) return "Plaza El Tejar";
+  if (exp.includes("castilla")) return "Paseo Castilla";
+  const org = normalizePilatesText(originPc);
+  if (org.includes("tejar")) return "Plaza El Tejar";
+  if (org.includes("castilla")) return "Paseo Castilla";
+  return "Sin centro";
+}
+
+export function formatPilatesIbanDisplay(iban?: string | null): string {
+  const clean = String(iban || "").toUpperCase().replace(/\s+/g, "");
+  if (!clean) return "";
+  return clean.replace(/(.{4})/g, "$1 ").trim();
+}
+
+export function getPilatesDeviceId(): string {
+  if (typeof window === "undefined") return "server_device";
+  try {
+    let id = localStorage.getItem(STORAGE_KEYS.DEVICE_ID);
+    if (!id) {
+      id = `pil_pc_${generateUuid()}`;
+      localStorage.setItem(STORAGE_KEYS.DEVICE_ID, id);
+    }
+    return id;
+  } catch {
+    return getClientInstanceId();
+  }
 }
 
 function normalizeDni(val?: string | null): string {
@@ -615,7 +776,9 @@ export function getPilatesSecurityConfig(): PilatesSecurityConfig {
     return {
       masterPin: DEFAULT_MASTER_PIN,
       allowReceptionWelcomeCard: true,
-      pcAlias: "PC Recepción Principal",
+      centro: "Paseo Castilla",
+      pcAlias: "PC 1",
+      popupScope: "this_pc",
       updatedAt: new Date().toISOString(),
     };
   }
@@ -623,13 +786,20 @@ export function getPilatesSecurityConfig(): PilatesSecurityConfig {
     const raw = localStorage.getItem(STORAGE_KEYS.SECURITY);
     if (raw) {
       const parsed = JSON.parse(raw);
+      const rawCentro = String(parsed.centro || "");
+      const centro: PilatesCentro =
+        rawCentro === "Plaza El Tejar" ? "Plaza El Tejar" : "Paseo Castilla";
+      const popupScope: PilatesPopupScope =
+        parsed.popupScope === "same_center" ? "same_center" : "this_pc";
       return {
         masterPin: String(parsed.masterPin || DEFAULT_MASTER_PIN),
         allowReceptionWelcomeCard:
           typeof parsed.allowReceptionWelcomeCard === "boolean"
             ? parsed.allowReceptionWelcomeCard
             : true,
-        pcAlias: String(parsed.pcAlias || "PC Recepción 1"),
+        centro,
+        pcAlias: String(parsed.pcAlias || "PC 1"),
+        popupScope,
         updatedAt: String(parsed.updatedAt || new Date().toISOString()),
       };
     }
@@ -637,9 +807,22 @@ export function getPilatesSecurityConfig(): PilatesSecurityConfig {
   return {
     masterPin: DEFAULT_MASTER_PIN,
     allowReceptionWelcomeCard: true,
-    pcAlias: "PC Recepción 1",
+    centro: "Paseo Castilla",
+    pcAlias: "PC 1",
+    popupScope: "this_pc",
     updatedAt: new Date().toISOString(),
   };
+}
+
+export function formatPilatesOriginLabel(cfg: Pick<PilatesSecurityConfig, "centro" | "pcAlias">): string {
+  const centro = cfg.centro || "Paseo Castilla";
+  const alias = String(cfg.pcAlias || "").trim();
+  if (!alias) return centro;
+  const normAlias = normalizePilatesText(alias);
+  if (normAlias.includes("castilla") || normAlias.includes("tejar")) {
+    return alias;
+  }
+  return `${centro} · ${alias}`;
 }
 
 export function savePilatesSecurityConfig(
@@ -900,7 +1083,8 @@ export function exportPilatesAttendancesCsv(
     "Código QR",
     "Alumno Pilates",
     "Plan / Tarifa",
-    "Sesiones Restantes",
+    "Asistencias Mes",
+    "Centro",
     "Mostrador / Origen",
   ];
 
@@ -922,6 +1106,14 @@ export function exportPilatesAttendancesCsv(
             minute: "2-digit",
           })
         : "—");
+    const planClasses = getPilatesPlanMonthlyClasses(a.tipo_plan);
+    const mesCountLabel =
+      typeof a.clases_mes_tras_entrada === "number"
+        ? planClasses
+          ? `${a.clases_mes_tras_entrada}/${planClasses}`
+          : `${a.clases_mes_tras_entrada}`
+        : "—";
+    const centroLabel = inferPilatesCentroFromOrigin(a.origen_pc, a.centro);
     return [
       a.fecha_iso,
       a.hora_corta,
@@ -929,7 +1121,8 @@ export function exportPilatesAttendancesCsv(
       a.codigo_qr,
       a.alumno_nombre,
       a.tipo_plan,
-      a.sesiones_restantes_tras_entrada ?? "Mensual",
+      mesCountLabel,
+      centroLabel,
       a.origen_pc,
     ]
       .map(escapeCsv)
@@ -1111,8 +1304,10 @@ export function initPilatesCrossPcSync(): void {
         periodo_mes: periodoMes,
         tipo_plan: event.tipoPlan,
         sesiones_restantes_tras_entrada: event.sesionesRestantes,
+        clases_mes_tras_entrada: event.asistenciasMes,
         aviso_renovacion: event.requiereAvisoAmable,
         origen_pc: event.origenPc,
+        centro: event.centro,
       };
       writePilatesAttendancesLocal([newAtt, ...localAtt], false);
       window.dispatchEvent(new CustomEvent("df_pilates_updated", { detail: { remote: true } }));
@@ -1257,7 +1452,7 @@ export async function syncPilatesFromCloudIfEnabled(): Promise<PilatesStudent[]>
             : isBaja
             ? 0
             : preset.sesionesIncluidas,
-        sesiones_totales_bono: meta.sesiones_totales_bono ?? preset.sesionesIncluidas,
+        sesiones_totales_bono: preset.sesionesIncluidas ?? meta.sesiones_totales_bono ?? null,
         metodo_pago: meta.metodo_pago || "TPV",
         iban: meta.iban || "",
         estado: isBaja ? "Baja" : "Activo",
@@ -1443,8 +1638,23 @@ export async function savePilatesStudent(
 
   if (estadoFinal === "Baja") {
     estadoCuotaFinal = "Baja";
-  } else if (preset.esBono && sesionesRestantes === 0) {
-    estadoCuotaFinal = "Renovación Pendiente";
+  }
+
+  const currentMonth = getCurrentYearMonth();
+  let ultimoMesPagado = previous?.ultimo_mes_pagado || "";
+  if (estadoFinal === "Activo") {
+    if (estadoCuotaFinal === "Al día") {
+      // Si es nuevo alumno al día o el usuario marcó explícitamente "Al día" manualmente,
+      // actualizamos al mes actual para que desaparezca el rojo de impago.
+      if (!previous || previous.estado_cuota !== "Al día" || input.estado_cuota === "Al día") {
+        ultimoMesPagado =
+          previous?.ultimo_mes_pagado && previous.ultimo_mes_pagado > currentMonth
+            ? previous.ultimo_mes_pagado
+            : currentMonth;
+      }
+    } else if (!previous) {
+      ultimoMesPagado = "";
+    }
   }
 
   const student: PilatesStudent = {
@@ -1473,7 +1683,7 @@ export async function savePilatesStudent(
       .replace(/\s+/g, ""),
     estado: estadoFinal,
     estado_cuota: estadoCuotaFinal,
-    ultimo_mes_pagado: previous?.ultimo_mes_pagado || getCurrentYearMonth(),
+    ultimo_mes_pagado: ultimoMesPagado,
     notas_salud: String(input.notas_salud || "").trim(),
     fecha_alta: previous?.fecha_alta,
     fecha_baja: previous?.fecha_baja,
@@ -1602,63 +1812,54 @@ export async function processPilatesScan(
   });
 
   const cfg = getPilatesSecurityConfig();
-  const origenPc = options?.originLabel || cfg.pcAlias || "PC Recepción";
+  const centro: PilatesCentro = cfg.centro || "Paseo Castilla";
+  const origenPc = options?.originLabel || formatPilatesOriginLabel(cfg);
+  const mesCorto = formatPilatesMonthShort(currentMonth);
 
-  // Lógica Horario Libre 24h: NUNCA deniega con sirena roja; descuenta 1 sesión si es bono > 0
-  let nuevoSaldoSesiones = student.sesiones_restantes;
-  let nuevoEstadoCuota: PilatesEstadoCuota = student.estado_cuota;
+  // Lógica acordada con Enrique (04/12/2026):
+  // - Contador mensual ascendente dentro del mes natural (0/8 -> 1/8 ... -> 9/8 si mes largo/recuperaciones).
+  // - Se reinicia automáticamente el día 1 de cada mes natural.
+  // - NUNCA resta ni deniega con sirena; avisa visualmente en rojo si es cuota NO-SEPA impagada del mes.
+  const allAttendances = getPilatesAttendances();
+  const prevAsistenciasMes = getPilatesMonthlyAttendanceCount(
+    student.id,
+    allAttendances,
+    currentMonth
+  );
+  const asistenciasMes = prevAsistenciasMes + 1;
+  const clasesPlanMes = getPilatesPlanMonthlyClasses(student.tipo_plan);
+  const esImpagoMes = isPilatesStudentUnpaidCurrentMonth(student, currentMonth);
+
+  const nuevoEstadoCuota: PilatesEstadoCuota =
+    student.estado === "Baja" ? "Baja" : esImpagoMes ? "Renovación Pendiente" : "Al día";
+  const nuevoSaldoSesiones =
+    clasesPlanMes !== null ? Math.max(0, clasesPlanMes - asistenciasMes) : student.sesiones_restantes;
+
   let requiereAvisoAmable = false;
   let mensajeEstado = "";
 
   if (student.estado === "Baja") {
     requiereAvisoAmable = true;
-    nuevoEstadoCuota = "Baja";
-    mensajeEstado = "Ficha marcada como Baja · Revisar reactivación con amabilidad en mostrador";
-  } else if (student.es_bono) {
-    const saldoPrevio = typeof student.sesiones_restantes === "number" ? student.sesiones_restantes : 0;
-    if (saldoPrevio > 0) {
-      nuevoSaldoSesiones = saldoPrevio - 1;
-      if (nuevoSaldoSesiones === 0) {
-        nuevoEstadoCuota = "Renovación Pendiente";
-        requiereAvisoAmable = true;
-        mensajeEstado = `Última sesión consumida (0 restantes) · Recordar renovación del ${student.tipo_plan}`;
-      } else {
-        nuevoEstadoCuota = "Al día";
-        requiereAvisoAmable = false;
-        mensajeEstado = `${student.tipo_plan} Activo · Quedan ${nuevoSaldoSesiones} ${
-          nuevoSaldoSesiones === 1 ? "sesión disponible" : "sesiones disponibles"
-        }`;
-      }
-    } else {
-      nuevoSaldoSesiones = 0;
-      nuevoEstadoCuota = "Renovación Pendiente";
-      requiereAvisoAmable = true;
-      mensajeEstado = `Bono sin sesiones restantes (0/${student.sesiones_totales_bono || 4}) · Recordar renovación con amabilidad`;
-    }
+    mensajeEstado = "Ficha marcada como Baja · Revisar reactivación en mostrador";
+  } else if (esImpagoMes) {
+    requiereAvisoAmable = true;
+    mensajeEstado = `Cuota ${mesCorto} pendiente (${student.metodo_pago} · ${student.importe_cuota.toFixed(
+      2
+    )} €) · Recordar pago en mostrador`;
+  } else if (clasesPlanMes !== null) {
+    requiereAvisoAmable = false;
+    mensajeEstado =
+      asistenciasMes > clasesPlanMes
+        ? `${asistenciasMes}/${clasesPlanMes} clases en ${mesCorto} · Recuperación / mes largo`
+        : `${asistenciasMes}/${clasesPlanMes} clases en ${mesCorto} · Cuota al día (${student.metodo_pago})`;
   } else {
-    if (student.estado_cuota === "Renovación Pendiente") {
-      requiereAvisoAmable = true;
-      mensajeEstado = "Mensualidad pendiente de renovación · Recordar pago del mes con amabilidad";
-    } else {
-      requiereAvisoAmable = false;
-      mensajeEstado = `${student.tipo_plan} al día · Acceso Libre 24h`;
-    }
+    requiereAvisoAmable = false;
+    mensajeEstado = `${student.tipo_plan} al día · ${asistenciasMes} ${
+      asistenciasMes === 1 ? "clase" : "clases"
+    } en ${mesCorto}`;
   }
 
-  // Actualizar alumno en listado local + sincronizar censo entre los 2 PCs
-  const allStudents = getPilatesStudents();
-  const updatedStudent: PilatesStudent = {
-    ...student,
-    sesiones_restantes: nuevoSaldoSesiones,
-    estado_cuota: nuevoEstadoCuota,
-    actualizado_en: nowIso,
-  };
-  const nextStudents = allStudents.map((s) => (s.id === student.id ? updatedStudent : s));
-  writePilatesStudentsLocal(nextStudents, true, updatedStudent);
-  await syncPilatesStudentToCloudIfEnabled(updatedStudent);
-
   // Registrar asistencia 24h (con temporizador automático de 50 minutos en sala)
-  const allAttendances = getPilatesAttendances();
   const exitDate = new Date(now.getTime() + PILATES_SESSION_DURATION_MS);
   const horaSalidaPrevista = exitDate.toLocaleTimeString("es-ES", {
     hour: "2-digit",
@@ -1666,18 +1867,20 @@ export async function processPilatesScan(
   });
   const newAttendance: PilatesAttendance = {
     id: `pil_att_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-    alumno_id: updatedStudent.id,
-    alumno_nombre: updatedStudent.nombre_completo,
-    codigo_qr: updatedStudent.codigo_qr,
+    alumno_id: student.id,
+    alumno_nombre: student.nombre_completo,
+    codigo_qr: student.codigo_qr,
     fecha_hora: nowIso,
     fecha_iso: todayIso,
     hora_corta: horaEntrada,
     hora_salida_prevista: horaSalidaPrevista,
     periodo_mes: currentMonth,
-    tipo_plan: updatedStudent.tipo_plan,
+    tipo_plan: student.tipo_plan,
     sesiones_restantes_tras_entrada: nuevoSaldoSesiones,
+    clases_mes_tras_entrada: asistenciasMes,
     aviso_renovacion: requiereAvisoAmable,
     origen_pc: origenPc,
+    centro,
   };
   const nextAttendances = [newAttendance, ...allAttendances];
   writePilatesAttendancesLocal(nextAttendances, true);
@@ -1686,40 +1889,44 @@ export async function processPilatesScan(
     try {
       await supabase.from("asistencias").insert([
         {
-          alumno_id: updatedStudent.id,
+          alumno_id: student.id,
           fecha_hora: nowIso,
         },
       ]);
     } catch {}
   }
 
-  const asistenciasMes = nextAttendances.filter(
-    (a) => a.alumno_id === updatedStudent.id && a.periodo_mes === currentMonth
-  ).length;
-
   const checkInEvent: PilatesCheckInEvent = {
     eventUid: `pil_evt_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-    studentId: updatedStudent.id,
-    codigoQr: updatedStudent.codigo_qr,
-    nombreCompleto: updatedStudent.nombre_completo,
-    fotoUrl: updatedStudent.foto_url || "",
-    tipoPlan: updatedStudent.tipo_plan,
-    esBono: updatedStudent.es_bono,
+    studentId: student.id,
+    codigoQr: student.codigo_qr,
+    nombreCompleto: student.nombre_completo,
+    fotoUrl: student.foto_url || "",
+    tipoPlan: student.tipo_plan,
+    esBono: student.es_bono,
     sesionesRestantes: nuevoSaldoSesiones,
-    sesionesTotalesBono: updatedStudent.sesiones_totales_bono,
+    sesionesTotalesBono: clasesPlanMes,
+    clasesPlanMes,
     estadoCuota: nuevoEstadoCuota,
+    metodoPago: student.metodo_pago,
+    importeCuota: student.importe_cuota,
+    esImpagoMes,
     requiereAvisoAmable,
     mensajeEstado,
     asistenciasMes,
     horaEntrada,
     fechaCorta,
     origenPc,
+    centro,
+    senderInstanceId: getClientInstanceId(),
+    senderDeviceId: getPilatesDeviceId(),
     timestamp: Date.now(),
   };
 
-  // Emitir en vivo (<150ms) al propio PC y al segundo PC de recepción vía Supabase Realtime Broadcast
+  // Emitir en vivo (<150ms) para actualizar Sala en Vivo e Historial en todos los PCs;
+  // la tarjeta discreta visual filtrará por ordenador/centro en cada puesto.
   await publishSyncEvent("df_pilates_checkin", checkInEvent);
-  publishSyncEvent("df_pilates_updated", { reason: "checkin", studentId: updatedStudent.id });
+  publishSyncEvent("df_pilates_updated", { reason: "checkin", studentId: student.id });
 
   return {
     matched: true,
@@ -1758,20 +1965,15 @@ export async function registrarCobroPilates(
   const nowIso = now.toISOString();
   const periodoMes = input.periodoMes || getCurrentYearMonth();
 
-  let sesionesRecargadas: number | null = null;
-  let nuevoSaldoSesiones: number | null = null;
-
+  // Regla acordada con Enrique (04/12/2026):
+  // Al cobrar una cuota mensual, se ACTUALIZA el plan y su cupo mensual (ej. 8 o 12 clases),
+  // NUNCA se suman al saldo del mes anterior (evita casos como 6 + 8 = 14).
+  let sesionesPlanActualizadas: number | null = null;
   if (preset.esBono) {
-    const addCount =
+    sesionesPlanActualizadas =
       typeof input.sesionesExtra === "number" && input.sesionesExtra > 0
         ? input.sesionesExtra
-        : preset.sesionesIncluidas || 4;
-    sesionesRecargadas = addCount;
-    const currentSaldo =
-      student.es_bono && typeof student.sesiones_restantes === "number"
-        ? Math.max(0, student.sesiones_restantes)
-        : 0;
-    nuevoSaldoSesiones = currentSaldo + addCount;
+        : preset.sesionesIncluidas || 8;
   }
 
   const updatedStudent: PilatesStudent = {
@@ -1780,10 +1982,8 @@ export async function registrarCobroPilates(
     es_bono: preset.esBono,
     importe_cuota: Number(input.importe || preset.importeSugerido),
     metodo_pago: input.metodoPago,
-    sesiones_restantes: nuevoSaldoSesiones,
-    sesiones_totales_bono: preset.esBono
-      ? Math.max(preset.sesionesIncluidas ?? 4, nuevoSaldoSesiones ?? 0)
-      : null,
+    sesiones_restantes: sesionesPlanActualizadas,
+    sesiones_totales_bono: sesionesPlanActualizadas,
     estado: "Activo",
     estado_cuota: "Al día",
     ultimo_mes_pagado: periodoMes,
@@ -1802,7 +2002,7 @@ export async function registrarCobroPilates(
   const concepto =
     input.conceptoPersonalizado?.trim() ||
     (preset.esBono
-      ? `Renovación ${preset.id} (+${sesionesRecargadas} sesiones)`
+      ? `Cuota ${preset.id} · ${periodoMes}`
       : `Cuota ${preset.id} · ${periodoMes}`);
 
   const payment: PilatesPayment = {
@@ -1826,7 +2026,7 @@ export async function registrarCobroPilates(
     tipo_plan: preset.id,
     importe: Number(input.importe),
     metodo_pago: input.metodoPago,
-    sesiones_recargadas: sesionesRecargadas,
+    sesiones_recargadas: sesionesPlanActualizadas,
     notas: input.notas?.trim() || undefined,
   };
 
@@ -1907,13 +2107,10 @@ export function getPilatesDashboardKpis(
     yesterdayDate.getMonth() + 1
   ).padStart(2, "0")}-${String(yesterdayDate.getDate()).padStart(2, "0")}`;
 
+  const currentMonth = getCurrentYearMonth();
   const activos = students.filter((s) => s.estado === "Activo");
-  const alDia = activos.filter(
-    (s) => s.estado_cuota === "Al día" && (!s.es_bono || (s.sesiones_restantes ?? 0) > 0)
-  );
-  const pendientes = activos.filter(
-    (s) => s.estado_cuota === "Renovación Pendiente" || (s.es_bono && (s.sesiones_restantes ?? 0) <= 0)
-  );
+  const pendientes = activos.filter((s) => isPilatesStudentUnpaidCurrentMonth(s, currentMonth));
+  const alDia = activos.filter((s) => !isPilatesStudentUnpaidCurrentMonth(s, currentMonth));
   const enSalaAhora = getPilatesActiveRoomSessions(nowMs).length;
   const asistenciasHoy = attendances.filter((a) => a.fecha_iso === todayIso).length;
   const asistenciasAyer = attendances.filter((a) => a.fecha_iso === yesterdayIso).length;
@@ -2427,11 +2624,13 @@ export function triggerPilatesDesktopNotification(event: PilatesCheckInEvent): v
   if (!isWindowInBackground) return;
 
   try {
-    const title = event.requiereAvisoAmable
-      ? `Pilates 24h · ${event.nombreCompleto} (Revisar Renovación)`
-      : `✓ Acceso Pilates 24h · ${event.nombreCompleto}`;
+    const title = event.esImpagoMes
+      ? `Cuota Pendiente · ${event.nombreCompleto}`
+      : event.requiereAvisoAmable
+      ? `Pilates 24h · ${event.nombreCompleto} (Revisar)`
+      : `✓ Acceso Pilates · ${event.nombreCompleto}`;
     const notif = new Notification(title, {
-      body: `${event.mensajeEstado} • Entrada ${event.horaEntrada} (${event.codigoQr})`,
+      body: `${event.mensajeEstado} • ${event.origenPc} · ${event.horaEntrada}`,
       tag: `pilates_checkin_${event.studentId}`,
       silent: true,
     });
