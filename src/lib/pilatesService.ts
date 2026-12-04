@@ -1233,6 +1233,14 @@ export function initPilatesCrossPcSync(): void {
       const mergedList = [...localAtt];
       let attChanged = false;
       for (const incomingAtt of detail.attendances as PilatesAttendance[]) {
+        if (
+          String(incomingAtt.id || "").includes("_qa_") ||
+          String(incomingAtt.alumno_id || "").startsWith("qa_") ||
+          String(incomingAtt.alumno_nombre || "").includes("Demo Visual QA") ||
+          String(incomingAtt.alumno_nombre || "").includes("QA Remoto")
+        ) {
+          continue;
+        }
         const incTime = new Date(incomingAtt.fecha_hora).getTime();
         const existingIdx = mergedList.findIndex(
           (loc) =>
@@ -1300,6 +1308,12 @@ export function initPilatesCrossPcSync(): void {
 
   subscribeSyncEvent("df_pilates_checkin", (event: PilatesCheckInEvent) => {
     if (!event || !event.studentId) return;
+    if (
+      String(event.eventUid || "").startsWith("qa_") ||
+      String(event.studentId || "").startsWith("qa_")
+    ) {
+      return;
+    }
     const localAtt = getPilatesAttendances();
     const eventTimeMs = event.timestamp || Date.now();
     // Evitar duplicar si este mismo PC ya registró la asistencia hace menos de 5 segundos
@@ -1509,7 +1523,13 @@ export async function syncPilatesFromCloudIfEnabled(): Promise<PilatesStudent[]>
           const pilatesMap = new Map<string, PilatesStudent>();
           for (const st of sorted) pilatesMap.set(st.id, st);
 
-          const localAtt = getPilatesAttendances();
+          const localAtt = getPilatesAttendances().filter(
+            (loc) =>
+              pilatesMap.has(loc.alumno_id) &&
+              !String(loc.id || "").includes("_qa_") &&
+              !String(loc.alumno_nombre || "").includes("Demo Visual QA") &&
+              !String(loc.alumno_nombre || "").includes("QA Remoto")
+          );
           const mergedAtt = [...localAtt];
 
           for (const row of attRows) {
