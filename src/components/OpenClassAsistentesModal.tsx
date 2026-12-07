@@ -27,6 +27,8 @@ import {
   deleteAlumnosClasesBySessionDate,
   normalizeSede,
   isSesionSuspendida,
+  getSesionSuspensionReason,
+  hydrateSuspendedSessionsFromClasses,
   suspenderSesionManualmente,
   reactivarSesionSuspendida,
   DEFAULT_STUDIO2_OPEN_CLASSES,
@@ -62,7 +64,16 @@ export default function OpenClassAsistentesModal({
 }: OpenClassAsistentesModalProps) {
   const [catalogClasses, setCatalogClasses] = useState<any[]>(openClassesCatalog || []);
   const [selectedClaseOverride, setSelectedClaseOverride] = useState<any | null>(null);
-  const activeClase = selectedClaseOverride || clase || (catalogClasses.length > 0 ? catalogClasses[0] : null);
+  const [liveProfesorByClassId, setLiveProfesorByClassId] = useState<Record<string, string>>({});
+  const baseActiveClase = selectedClaseOverride || clase || (catalogClasses.length > 0 ? catalogClasses[0] : null);
+  const activeClase = useMemo(() => {
+    if (!baseActiveClase) return null;
+    const liveProf = liveProfesorByClassId[baseActiveClase.id];
+    if (liveProf) {
+      return { ...baseActiveClase, raw_profesor: liveProf, profesor: liveProf };
+    }
+    return baseActiveClase;
+  }, [baseActiveClase, liveProfesorByClassId]);
 
   const [reservas, setReservas] = useState<OpenClassReserva[]>([]);
   const [searchTerm, setSearchTerm] = useState("");
@@ -98,6 +109,9 @@ export default function OpenClassAsistentesModal({
               isOpenClassCuadrante(c) ||
               DEFAULT_STUDIO2_OPEN_CLASSES.some((d) => d.id === c.id)
           );
+          if (ocList.length > 0) {
+            hydrateSuspendedSessionsFromClasses(ocList);
+          }
           setCatalogClasses(ocList.length > 0 ? ocList : DEFAULT_STUDIO2_OPEN_CLASSES);
         });
     }
@@ -204,12 +218,16 @@ export default function OpenClassAsistentesModal({
     isOpen: false,
     mode: "suspend"
   });
-  const [suspendReason, setSuspendReason] = useState("Decisión de Dirección / Imprevisto técnico");
+  const [suspendReason, setSuspendReason] = useState("Festivo / Vacaciones de Navidad");
   const [isSuspending, setIsSuspending] = useState(false);
 
   const isCurrentSessionSuspended = Boolean(
-    activeClase && currentCalendarDay && isSesionSuspendida(activeClase.id, currentCalendarDay.dateISO)
+    activeClase && currentCalendarDay && isSesionSuspendida(activeClase.id, currentCalendarDay.dateISO, activeClase)
   );
+  const currentSuspensionReason =
+    activeClase && currentCalendarDay
+      ? getSesionSuspensionReason(activeClase.id, currentCalendarDay.dateISO, activeClase)
+      : undefined;
 
   const loadReservas = async () => {
     if (!activeClase || !currentCalendarDay) return;
@@ -221,6 +239,20 @@ export default function OpenClassAsistentesModal({
     const dateISO = currentCalendarDay.dateISO;
 
     try {
+      const { data: freshClaseRow } = await supabase
+        .from("clases_cuadrante")
+        .select("id, profesor")
+        .eq("id", classUUID)
+        .maybeSingle();
+      if (freshClaseRow?.profesor) {
+        hydrateSuspendedSessionsFromClasses([freshClaseRow]);
+        setLiveProfesorByClassId(prev =>
+          prev[activeClase.id] === freshClaseRow.profesor
+            ? prev
+            : { ...prev, [activeClase.id]: freshClaseRow.profesor }
+        );
+      }
+
       const { data: directAc, error: directAcErr } = await supabase
         .from("alumnos_clases")
         .select(`
@@ -546,18 +578,26 @@ export default function OpenClassAsistentesModal({
     if (!activeClase || !currentCalendarDay) return;
     setIsSuspending(true);
     try {
-      const res = await suspenderSesionManualmente(activeClase.id, currentCalendarDay.dateISO, suspendReason);
+      const res = await suspenderSesionManualmente(
+        activeClase.id,
+        currentCalendarDay.dateISO,
+        suspendReason,
+        activeClase.nombre_clase
+      );
       if (res.success) {
+        if (res.updatedProfesor) {
+          setLiveProfesorByClassId(prev => ({ ...prev, [activeClase.id]: res.updatedProfesor! }));
+        }
         playSound(true);
         setStatusMessage({
           type: "success",
-          text: `⚠️ Sesión suspendida correctamente por Administración. Se cancelaron ${res.count} reserva(s).`
+          text: `⚠️ Sesión suspendida y guardada en la nube. Se cancelaron ${res.count} reserva(s) y ya está bloqueada en la app.`
         });
         setConfirmSuspendModal({ isOpen: false, mode: "suspend" });
         loadReservas();
         if (onReservationChanged) onReservationChanged();
       } else {
-        throw new Error("No se pudo suspender la sesión.");
+        throw new Error(res.message || "No se pudo suspender la sesión.");
       }
     } catch (err: any) {
       playSound(false);
@@ -574,16 +614,25 @@ export default function OpenClassAsistentesModal({
     if (!activeClase || !currentCalendarDay) return;
     setIsSuspending(true);
     try {
-      const res = await reactivarSesionSuspendida(activeClase.id, currentCalendarDay.dateISO);
+      const res = await reactivarSesionSuspendida(
+        activeClase.id,
+        currentCalendarDay.dateISO,
+        activeClase.nombre_clase
+      );
       if (res.success) {
+        if (res.updatedProfesor) {
+          setLiveProfesorByClassId(prev => ({ ...prev, [activeClase.id]: res.updatedProfesor! }));
+        }
         playSound(true);
         setStatusMessage({
           type: "success",
-          text: `✅ Sesión reactivada con éxito. Ya vuelve a estar disponible para reservas en la aplicación.`
+          text: `✅ Sesión reactivada en la nube con éxito. Ya vuelve a estar disponible para reservas en la aplicación.`
         });
         setConfirmSuspendModal({ isOpen: false, mode: "reactivate" });
         loadReservas();
         if (onReservationChanged) onReservationChanged();
+      } else {
+        throw new Error(res.message || "No se pudo reactivar la sesión.");
       }
     } catch (err: any) {
       playSound(false);
@@ -607,7 +656,7 @@ export default function OpenClassAsistentesModal({
 
   // Batch or Single Free / Recovery (0 €) Enrollment — works for ANY student even without prior bono, ZERO fake payments
   const handleAddCortesiaStudentsToSession = async () => {
-    if (selectedCortesiaStudents.length === 0) return;
+    if (selectedCortesiaStudents.length === 0 || isCurrentSessionSuspended) return;
     setIsSubmittingAdd(true);
 
     try {
@@ -952,7 +1001,7 @@ export default function OpenClassAsistentesModal({
                 {availableSessions.map((session) => {
                   const count = getSesionReservasCount(activeClase.id, session.dateISO);
                   const isSelected = currentCalendarDay?.dateISO === session.dateISO;
-                  const isSusp = isSesionSuspendida(activeClase.id, session.dateISO);
+                  const isSusp = isSesionSuspendida(activeClase.id, session.dateISO, activeClase);
                   return (
                     <button
                       key={session.dateISO}
@@ -1137,7 +1186,7 @@ export default function OpenClassAsistentesModal({
                     Sesión Suspendida por Administración ({formattedDate})
                   </strong>
                   <p className="text-[11px] sm:text-xs text-rose-300/90 mt-0.5">
-                    Esta sesión está suspendida manualmente y no admite nuevas reservas hasta reactivarla.
+                    Esta sesión está suspendida en la nube{currentSuspensionReason ? ` (${currentSuspensionReason})` : ""} y no admite nuevas reservas hasta reactivarla.
                   </p>
                 </div>
               </div>
@@ -1619,6 +1668,7 @@ export default function OpenClassAsistentesModal({
                     onChange={(e) => setSuspendReason(e.target.value)}
                     className="w-full bg-[var(--color-bg)] border border-[var(--color-border)] rounded-xl px-3 py-2 text-xs text-white outline-none focus:border-rose-400 mb-2"
                   >
+                    <option value="Festivo / Vacaciones de Navidad">Festivo / Vacaciones de Navidad</option>
                     <option value="Decisión de Dirección / Imprevisto">Decisión de Dirección / Imprevisto</option>
                     <option value="Baja / Indisposición del Docente">Baja / Indisposición del Docente</option>
                     <option value="Mantenimiento / Obras en Sala">Mantenimiento / Obras en Sala</option>

@@ -21,6 +21,7 @@ import {
   isSingleDateClassExpired,
   extractDateISO,
   isOpenClassCuadrante,
+  getSuspendedDatesMap,
 } from "@/lib/classScheduleUtils";
 import { 
   syncReservasFromSupabase, 
@@ -33,6 +34,8 @@ import {
   LEGACY_ID_MAP,
   DEFAULT_STUDIO2_OPEN_CLASSES,
   isSesionSuspendida,
+  getSesionSuspensionReason,
+  hydrateSuspendedSessionsFromClasses,
   suspenderSesionManualmente,
   reactivarSesionSuspendida,
   getTodayISO
@@ -259,97 +262,140 @@ export default function ClasesPage() {
     selectedDateISO: string;
     reason: string;
     isProcessing: boolean;
+    feedback?: { type: "success" | "error"; text: string } | null;
   }>({
     isOpen: false,
     clase: null,
     selectedDateISO: "",
-    reason: "Decisión de Dirección / Imprevisto técnico",
-    isProcessing: false
+    reason: "Festivo / Vacaciones de Navidad",
+    isProcessing: false,
+    feedback: null
   });
 
   const handlePromptSuspendOpenClass = (clase: ClaseCuadrante) => {
-    const sessions = getUpcomingSessionsForClass(clase, 8);
     const todayISO = getTodayISO();
+    const sessions = getUpcomingSessionsForClass(clase, 10, todayISO);
     const todayOrUpcoming = sessions.find(s => s.dateISO >= todayISO);
     const chosenDate = todayOrUpcoming ? todayOrUpcoming.dateISO : (sessions[0]?.dateISO || todayISO);
     setSuspendModalState({
       isOpen: true,
       clase,
       selectedDateISO: chosenDate,
-      reason: "Decisión de Dirección / Imprevisto técnico",
-      isProcessing: false
+      reason: "Festivo / Vacaciones de Navidad",
+      isProcessing: false,
+      feedback: null
     });
+    // Refresco silencioso desde Supabase para reflejar suspensiones guardadas desde otro dispositivo
+    supabase
+      .from("clases_cuadrante")
+      .select("id, profesor")
+      .eq("id", clase.id)
+      .maybeSingle()
+      .then(({ data }) => {
+        if (data?.profesor) {
+          hydrateSuspendedSessionsFromClasses([data]);
+          setSuspendModalState(prev =>
+            prev.isOpen && prev.clase?.id === clase.id
+              ? { ...prev, clase: { ...prev.clase, profesor: data.profesor } }
+              : prev
+          );
+          setClases(prev =>
+            prev.map(c => (c.id === clase.id ? { ...c, profesor: data.profesor } : c))
+          );
+        }
+      });
   };
 
   const handleExecuteSuspendSessionFromTable = async () => {
     if (!suspendModalState.clase || !suspendModalState.selectedDateISO) return;
-    setSuspendModalState(prev => ({ ...prev, isProcessing: true }));
+    const targetClase = suspendModalState.clase;
+    const targetDateISO = suspendModalState.selectedDateISO;
+    const targetReason = suspendModalState.reason;
+    setSuspendModalState(prev => ({ ...prev, isProcessing: true, feedback: null }));
     try {
       const res = await suspenderSesionManualmente(
-        suspendModalState.clase.id,
-        suspendModalState.selectedDateISO,
-        suspendModalState.reason
+        targetClase.id,
+        targetDateISO,
+        targetReason,
+        targetClase.nombre_clase
       );
       if (res.success) {
         logActivity({
           origen: "recepcion",
           tipo_evento: "cancelacion_reserva",
-          descripcion: `Administración suspendió manualmente sesión de "${suspendModalState.clase.nombre_clase}" (${suspendModalState.selectedDateISO}). Motivo: ${suspendModalState.reason}. Se cancelaron ${res.count} reservas.`,
-          usuario_afectado: getTeacherForClassDate(suspendModalState.clase, suspendModalState.selectedDateISO) || "Alumnos Open Class",
-          sede: getStudioDisplayName(suspendModalState.clase.sede)
+          descripcion: `Administración suspendió manualmente sesión de "${targetClase.nombre_clase}" (${targetDateISO}). Motivo: ${targetReason}. Se cancelaron ${res.count} reservas.`,
+          usuario_afectado: getTeacherForClassDate(targetClase, targetDateISO) || "Alumnos Open Class",
+          sede: getStudioDisplayName(targetClase.sede)
         });
-        setModal({
-          isOpen: true,
-          title: "Sesión Suspendida",
-          message: `La sesión del ${suspendModalState.selectedDateISO} ha sido suspendida. Se cancelaron ${res.count} reservas y se reintegraron las clases a los alumnos.`,
-          type: "success",
-          confirmText: "Entendido"
-        });
-        setSuspendModalState(prev => ({ ...prev, isOpen: false, isProcessing: false }));
+        const updatedClaseObj: ClaseCuadrante = {
+          ...targetClase,
+          profesor: res.updatedProfesor || targetClase.profesor,
+        };
+        setClases(prev => prev.map(c => (c.id === targetClase.id ? updatedClaseObj : c)));
+        setSuspendModalState(prev => ({
+          ...prev,
+          clase: updatedClaseObj,
+          isProcessing: false,
+          feedback: {
+            type: "success",
+            text: `Sesión del ${formatShortSpanishDate(targetDateISO)} suspendida y guardada en la nube${res.count > 0 ? ` (${res.count} reserva(s) cancelada(s) y reembolsada(s))` : ""}. Puedes marcar más fechas o cerrar.`
+          }
+        }));
         fetchClasesAndEnrollments();
       } else {
-        throw new Error("No se pudo suspender la sesión.");
+        throw new Error(res.message || "No se pudo suspender la sesión en la base de datos.");
       }
     } catch (err: any) {
-      setModal({
-        isOpen: true,
-        title: "Error al Suspender",
-        message: err.message || "Error al suspender la sesión.",
-        type: "warning",
-        confirmText: "Cerrar"
-      });
-      setSuspendModalState(prev => ({ ...prev, isProcessing: false }));
+      setSuspendModalState(prev => ({
+        ...prev,
+        isProcessing: false,
+        feedback: {
+          type: "error",
+          text: err.message || "Error al suspender la sesión."
+        }
+      }));
     }
   };
 
   const handleExecuteReactivateSessionFromTable = async () => {
     if (!suspendModalState.clase || !suspendModalState.selectedDateISO) return;
-    setSuspendModalState(prev => ({ ...prev, isProcessing: true }));
+    const targetClase = suspendModalState.clase;
+    const targetDateISO = suspendModalState.selectedDateISO;
+    setSuspendModalState(prev => ({ ...prev, isProcessing: true, feedback: null }));
     try {
       const res = await reactivarSesionSuspendida(
-        suspendModalState.clase.id,
-        suspendModalState.selectedDateISO
+        targetClase.id,
+        targetDateISO,
+        targetClase.nombre_clase
       );
       if (res.success) {
-        setModal({
-          isOpen: true,
-          title: "Sesión Reactivada",
-          message: `La sesión del ${suspendModalState.selectedDateISO} vuelve a estar activa y admite reservas.`,
-          type: "success",
-          confirmText: "Entendido"
-        });
-        setSuspendModalState(prev => ({ ...prev, isOpen: false, isProcessing: false }));
+        const updatedClaseObj: ClaseCuadrante = {
+          ...targetClase,
+          profesor: res.updatedProfesor || targetClase.profesor,
+        };
+        setClases(prev => prev.map(c => (c.id === targetClase.id ? updatedClaseObj : c)));
+        setSuspendModalState(prev => ({
+          ...prev,
+          clase: updatedClaseObj,
+          isProcessing: false,
+          feedback: {
+            type: "success",
+            text: `Sesión del ${formatShortSpanishDate(targetDateISO)} reactivada en la nube. Ya vuelve a admitir reservas.`
+          }
+        }));
         fetchClasesAndEnrollments();
+      } else {
+        throw new Error(res.message || "No se pudo reactivar la sesión en la base de datos.");
       }
     } catch (err: any) {
-      setModal({
-        isOpen: true,
-        title: "Error al Reactivar",
-        message: err.message || "Error al reactivar la sesión.",
-        type: "warning",
-        confirmText: "Cerrar"
-      });
-      setSuspendModalState(prev => ({ ...prev, isProcessing: false }));
+      setSuspendModalState(prev => ({
+        ...prev,
+        isProcessing: false,
+        feedback: {
+          type: "error",
+          text: err.message || "Error al reactivar la sesión."
+        }
+      }));
     }
   };
 
@@ -370,6 +416,7 @@ export default function ClasesPage() {
   const [scheduleMode, setScheduleMode] = useState<ClassScheduleMode>("semanal");
   const [fechaUnica, setFechaUnica] = useState<string>("");
   const [profesoresPorFecha, setProfesoresPorFecha] = useState<Record<string, string>>({});
+  const [editingSuspendedDates, setEditingSuspendedDates] = useState<Record<string, string>>({});
   const [extraCustomDate, setExtraCustomDate] = useState<string>("");
 
   const [activeTeacherRecords, setActiveTeacherRecords] = useState<TeacherRecord[]>(() =>
@@ -440,6 +487,9 @@ export default function ClasesPage() {
         return a.hora_inicio.localeCompare(b.hora_inicio);
       });
       setClases(sortedData);
+      hydrateSuspendedSessionsFromClasses(sortedData, {
+        replaceAll: activeSede === "consolidado"
+      });
     }
 
     // 2. Fetch Enrollment Counts per class
@@ -528,6 +578,7 @@ export default function ClasesPage() {
     setScheduleMode("semanal");
     setFechaUnica(defaultNextMonday);
     setProfesoresPorFecha({});
+    setEditingSuspendedDates({});
     setExtraCustomDate("");
     setFormData({
       ...initialFormState,
@@ -550,6 +601,7 @@ export default function ClasesPage() {
     setScheduleMode(parsed.mode);
     setFechaUnica(parsed.fechaUnica || nextOccurrence);
     setProfesoresPorFecha(parsed.porFecha || {});
+    setEditingSuspendedDates(parsed.suspendedDates || {});
     setExtraCustomDate("");
     setFormData({
       sede: isStudio1(clase.sede) ? "tejar" : "castilla",
@@ -572,6 +624,7 @@ export default function ClasesPage() {
     setScheduleMode("por_semana");
     setFechaUnica(parsed.fechaUnica || nextOccurrence);
     setProfesoresPorFecha(parsed.porFecha || {});
+    setEditingSuspendedDates(parsed.suspendedDates || {});
     setExtraCustomDate("");
     setFormData({
       sede: isStudio1(clase.sede) ? "tejar" : "castilla",
@@ -678,6 +731,7 @@ export default function ClasesPage() {
       fechaUnica: scheduleMode === "fecha_unica" ? fechaUnica : undefined,
       porFecha: scheduleMode === "por_semana" ? profesoresPorFecha : undefined,
       isOpenClass: classModality === "open_class",
+      suspendedDates: isEditing ? editingSuspendedDates : undefined,
     });
 
     const candidatePayload = {
@@ -1166,6 +1220,9 @@ export default function ClasesPage() {
                           .slice(0, 3)
                       : [];
                   const isExpiredSingleDate = isSingleDateClassExpired(item);
+                  const upcomingSuspendedDates = Object.keys(parsedSched.suspendedDates || {})
+                    .filter(d => d >= todayISORef)
+                    .sort();
 
                   return (
                     <tr key={item.id || idx} className="hover:bg-[var(--color-bg-hover)] transition-colors">
@@ -1236,7 +1293,7 @@ export default function ClasesPage() {
                             <span className="text-[9.5px] uppercase font-bold tracking-wider px-2 py-0.5 rounded-md bg-purple-500/10 text-purple-300 border border-purple-500/20">
                               Open Class • Sin matrícula
                             </span>
-                            {ocDayItem && isSesionSuspendida(item.id, ocDayItem.dateISO) ? (
+                            {ocDayItem && isSesionSuspendida(item.id, ocDayItem.dateISO, item) ? (
                               <span className="px-2.5 py-0.5 rounded-full text-xs font-bold border inline-flex items-center gap-1.5 bg-rose-500/15 text-rose-300 border-rose-500/40 shadow-sm">
                                 <AlertTriangle size={12} className="text-rose-400" />
                                 <span>{ocIsToday ? "Hoy: Suspendida" : `Próx. ${ocDayItem?.fullLabel}: Suspendida`}</span>
@@ -1255,6 +1312,16 @@ export default function ClasesPage() {
                                     ? `Hoy: ${ocReservasCount} / ${maxCap} reservas`
                                     : `Próx. ${ocDayItem?.fullLabel}: ${ocReservasCount} / ${maxCap} reservas`}
                                 </span>
+                              </span>
+                            )}
+                            {upcomingSuspendedDates.length > 0 && (
+                              <span
+                                className="text-[10px] font-semibold px-2 py-0.5 rounded-md bg-rose-950/60 text-rose-300 border border-rose-500/35 whitespace-nowrap"
+                                title={`Fechas suspendidas guardadas en la nube: ${upcomingSuspendedDates.map(d => formatShortSpanishDate(d)).join(", ")}`}
+                              >
+                                {upcomingSuspendedDates.length === 1
+                                  ? `Susp.: ${formatShortSpanishDate(upcomingSuspendedDates[0])}`
+                                  : `${upcomingSuspendedDates.length} fechas susp. (${upcomingSuspendedDates.slice(0, 2).map(d => formatShortSpanishDate(d)).join(", ")}${upcomingSuspendedDates.length > 2 ? "…" : ""})`}
                               </span>
                             )}
                           </div>
@@ -2036,72 +2103,167 @@ export default function ClasesPage() {
       {/* Modal especializado para Suspensión / Reactivación Manual de Sesiones Open Class */}
       {suspendModalState.isOpen && suspendModalState.clase && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm animate-in fade-in duration-200">
-          <div className="bg-[var(--color-bg-card)] border border-[var(--color-border)] rounded-2xl w-full max-w-lg shadow-2xl overflow-hidden flex flex-col animate-in zoom-in-95 duration-200">
+          <div className="bg-[var(--color-bg-card)] border border-[var(--color-border)] rounded-2xl w-full max-w-lg max-h-[90vh] shadow-2xl overflow-hidden flex flex-col animate-in zoom-in-95 duration-200">
             {/* Header */}
-            <div className="p-5 border-b border-[var(--color-border)] flex items-center justify-between bg-gradient-to-r from-[var(--color-bg)] to-[var(--color-bg-card)]">
-              <div className="flex items-center gap-3">
+            <div className="p-5 border-b border-[var(--color-border)] flex items-center justify-between bg-gradient-to-r from-[var(--color-bg)] to-[var(--color-bg-card)] shrink-0">
+              <div className="flex items-center gap-3 min-w-0">
                 <div className="w-10 h-10 rounded-xl bg-rose-500/15 text-rose-400 flex items-center justify-center border border-rose-500/30 shrink-0">
                   <AlertTriangle size={20} />
                 </div>
-                <div>
+                <div className="min-w-0">
                   <h3 className="text-base font-bold text-white font-[family-name:var(--font-heading)]">
                     Gestión de Suspensión de Sesión
                   </h3>
-                  <p className="text-xs text-slate-400">
+                  <p className="text-xs text-slate-400 break-words">
                     {suspendModalState.clase.nombre_clase} • {getTeacherForClassDate(suspendModalState.clase, suspendModalState.selectedDateISO)}
                   </p>
                 </div>
               </div>
               <button
                 type="button"
-                onClick={() => setSuspendModalState(prev => ({ ...prev, isOpen: false }))}
-                className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition-colors cursor-pointer"
+                onClick={() => setSuspendModalState(prev => ({ ...prev, isOpen: false, feedback: null }))}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition-colors cursor-pointer shrink-0"
               >
                 ✕
               </button>
             </div>
 
             {/* Body */}
-            <div className="p-5 space-y-4">
-              <div>
-                <label className="block text-xs font-bold text-slate-300 uppercase tracking-wider mb-2">
-                  1. Selecciona la Fecha de la Sesión:
-                </label>
-                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
-                  {getUpcomingSessionsForClass(suspendModalState.clase, 6).map((session) => {
-                    const isSusp = isSesionSuspendida(suspendModalState.clase!.id, session.dateISO);
-                    const isSelected = suspendModalState.selectedDateISO === session.dateISO;
-                    const resCount = getSesionReservasCount(suspendModalState.clase!.id, session.dateISO);
+            <div className="p-5 space-y-4 overflow-y-auto flex-1">
+              {suspendModalState.feedback && (
+                <div
+                  className={`p-3 rounded-xl text-xs font-semibold border flex items-start justify-between gap-2 ${
+                    suspendModalState.feedback.type === "success"
+                      ? "bg-emerald-950/50 border-emerald-500/50 text-emerald-200"
+                      : "bg-rose-950/50 border-rose-500/50 text-rose-200"
+                  }`}
+                >
+                  <span className="leading-relaxed">{suspendModalState.feedback.text}</span>
+                  <button
+                    type="button"
+                    onClick={() => setSuspendModalState(prev => ({ ...prev, feedback: null }))}
+                    className="text-slate-400 hover:text-white shrink-0 cursor-pointer"
+                  >
+                    ✕
+                  </button>
+                </div>
+              )}
 
-                    return (
-                      <button
-                        key={session.dateISO}
-                        type="button"
-                        onClick={() => setSuspendModalState(prev => ({ ...prev, selectedDateISO: session.dateISO }))}
-                        className={`p-2.5 rounded-xl text-left border transition-all cursor-pointer ${
-                          isSelected
-                            ? isSusp
-                              ? "bg-rose-500/20 border-rose-500 ring-2 ring-rose-400/50"
-                              : "bg-cyan-500/20 border-cyan-400 ring-2 ring-cyan-400/50"
-                            : isSusp
-                            ? "bg-rose-950/30 border-rose-500/30 opacity-70 hover:opacity-100"
-                            : "bg-[var(--color-bg)] border-[var(--color-border)] hover:border-slate-500"
-                        }`}
-                      >
-                        <div className="text-[11px] font-bold text-white flex items-center justify-between">
-                          <span>{session.dayShort} {session.dayNumber} {session.monthShort}</span>
-                          {isSusp ? (
-                            <span className="text-[9px] font-mono px-1 rounded bg-rose-500/30 text-rose-300">SUSP</span>
-                          ) : (
-                            <span className="text-[9px] font-mono text-cyan-400">{resCount} res</span>
-                          )}
-                        </div>
-                        <span className="text-[10px] text-slate-400 block mt-0.5">
-                          {session.isToday ? "Hoy" : session.fullLabel}
-                        </span>
-                      </button>
-                    );
-                  })}
+              {/* Resumen de fechas suspendidas actualmente en Supabase */}
+              {(() => {
+                const cloudSuspendedMap = getSuspendedDatesMap(suspendModalState.clase);
+                const todayISO = getTodayISO();
+                const upcomingCloudSuspended = Object.entries(cloudSuspendedMap)
+                  .filter(([d]) => d >= todayISO)
+                  .sort(([a], [b]) => a.localeCompare(b));
+
+                if (upcomingCloudSuspended.length === 0) return null;
+
+                return (
+                  <div className="p-3 rounded-xl bg-rose-950/30 border border-rose-500/35 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-bold text-rose-200 uppercase tracking-wider">
+                        Suspendidas en la nube ({upcomingCloudSuspended.length})
+                      </span>
+                      <span className="text-[10px] text-rose-300/80">
+                        Bloqueadas en App Alumnos
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {upcomingCloudSuspended.map(([dISO, reason]) => (
+                        <button
+                          key={dISO}
+                          type="button"
+                          onClick={() =>
+                            setSuspendModalState(prev => ({
+                              ...prev,
+                              selectedDateISO: dISO,
+                              feedback: null
+                            }))
+                          }
+                          title={reason}
+                          className={`px-2 py-1 rounded-lg text-[11px] font-bold border transition-all cursor-pointer ${
+                            suspendModalState.selectedDateISO === dISO
+                              ? "bg-rose-500 text-white border-rose-300"
+                              : "bg-rose-500/15 text-rose-200 border-rose-500/40 hover:bg-rose-500/25"
+                          }`}
+                        >
+                          {formatShortSpanishDate(dISO)} ({dISO})
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                );
+              })()}
+
+              <div>
+                <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+                  <label className="block text-xs font-bold text-slate-300 uppercase tracking-wider">
+                    1. Selecciona la Fecha de la Sesión:
+                  </label>
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-[10.5px] text-slate-400">Otra fecha:</span>
+                    <input
+                      type="date"
+                      value={suspendModalState.selectedDateISO}
+                      onChange={(e) => {
+                        if (e.target.value) {
+                          setSuspendModalState(prev => ({
+                            ...prev,
+                            selectedDateISO: e.target.value,
+                            feedback: null
+                          }));
+                        }
+                      }}
+                      className="bg-[var(--color-bg)] border border-[var(--color-border)] rounded-lg px-2 py-1 text-[11px] text-cyan-300 font-mono font-bold outline-none focus:border-cyan-400 cursor-pointer"
+                    />
+                  </div>
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                  {(() => {
+                    const baseSessions = getUpcomingSessionsForClass(suspendModalState.clase!, 9, getTodayISO());
+                    const hasSelected = baseSessions.some(s => s.dateISO === suspendModalState.selectedDateISO);
+                    const allSessions =
+                      hasSelected || !suspendModalState.selectedDateISO
+                        ? baseSessions
+                        : [...baseSessions, createCalendarDayFromISO(suspendModalState.selectedDateISO)].sort((a, b) =>
+                            a.dateISO.localeCompare(b.dateISO)
+                          );
+                    return allSessions.map((session) => {
+                      const isSusp = isSesionSuspendida(suspendModalState.clase!.id, session.dateISO, suspendModalState.clase);
+                      const isSelected = suspendModalState.selectedDateISO === session.dateISO;
+                      const resCount = getSesionReservasCount(suspendModalState.clase!.id, session.dateISO);
+
+                      return (
+                        <button
+                          key={session.dateISO}
+                          type="button"
+                          onClick={() => setSuspendModalState(prev => ({ ...prev, selectedDateISO: session.dateISO, feedback: null }))}
+                          className={`p-2.5 rounded-xl text-left border transition-all cursor-pointer ${
+                            isSelected
+                              ? isSusp
+                                ? "bg-rose-500/20 border-rose-500 ring-2 ring-rose-400/50"
+                                : "bg-cyan-500/20 border-cyan-400 ring-2 ring-cyan-400/50"
+                              : isSusp
+                              ? "bg-rose-950/30 border-rose-500/35 hover:border-rose-400"
+                              : "bg-[var(--color-bg)] border-[var(--color-border)] hover:border-slate-500"
+                          }`}
+                        >
+                          <div className="text-[11px] font-bold text-white flex items-center justify-between gap-1">
+                            <span>{session.dayShort} {session.dayNumber} {session.monthShort}</span>
+                            {isSusp ? (
+                              <span className="text-[9px] font-mono px-1 rounded bg-rose-500/30 text-rose-200 border border-rose-500/40">SUSP</span>
+                            ) : (
+                              <span className="text-[9px] font-mono text-cyan-400">{resCount} res</span>
+                            )}
+                          </div>
+                          <span className="text-[10px] text-slate-400 block mt-0.5">
+                            {session.isToday ? "Hoy" : session.fullLabel}
+                          </span>
+                        </button>
+                      );
+                    });
+                  })()}
                 </div>
               </div>
 
@@ -2109,7 +2271,13 @@ export default function ClasesPage() {
               {(() => {
                 const isSelectedSuspended = isSesionSuspendida(
                   suspendModalState.clase.id,
-                  suspendModalState.selectedDateISO
+                  suspendModalState.selectedDateISO,
+                  suspendModalState.clase
+                );
+                const savedReason = getSesionSuspensionReason(
+                  suspendModalState.clase.id,
+                  suspendModalState.selectedDateISO,
+                  suspendModalState.clase
                 );
                 const countEnrolled = getSesionReservasCount(
                   suspendModalState.clase.id,
@@ -2121,10 +2289,11 @@ export default function ClasesPage() {
                     <div className="p-4 rounded-xl bg-rose-950/30 border border-rose-500/40 text-xs text-rose-200 space-y-3">
                       <div className="flex items-center gap-2">
                         <AlertTriangle className="text-rose-400 shrink-0" size={16} />
-                        <strong className="text-rose-200">Esta sesión ya está suspendida por Administración</strong>
+                        <strong className="text-rose-200">Esta sesión ya está suspendida en la nube</strong>
                       </div>
                       <p className="text-[11px] text-rose-300/90 leading-relaxed">
-                        Fecha: <strong>{suspendModalState.selectedDateISO}</strong>. Las reservas fueron canceladas y los bonos reembolsados. Si deseas habilitarla nuevamente, pulsa reactivar.
+                        Fecha: <strong>{suspendModalState.selectedDateISO}</strong>
+                        {savedReason ? ` • Motivo: ${savedReason}` : ""}. Bloqueada para todos los alumnos y docentes en la app móvil. Si deseas habilitarla nuevamente, pulsa reactivar.
                       </p>
                       <button
                         type="button"
@@ -2151,14 +2320,14 @@ export default function ClasesPage() {
                 return (
                   <div className="space-y-3">
                     <div className="p-3.5 rounded-xl bg-amber-500/10 border border-amber-500/30 text-xs text-amber-200 space-y-1">
-                      <div className="flex items-center justify-between">
+                      <div className="flex items-center justify-between gap-2">
                         <strong className="text-amber-300">Sesión Abierta: {suspendModalState.selectedDateISO}</strong>
-                        <span className="font-mono font-bold text-white bg-slate-900/60 px-2 py-0.5 rounded border border-amber-500/30">
+                        <span className="font-mono font-bold text-white bg-slate-900/60 px-2 py-0.5 rounded border border-amber-500/30 whitespace-nowrap">
                           {countEnrolled} alumno(s) inscritos
                         </span>
                       </div>
                       <p className="text-[11px] text-amber-200/80 leading-relaxed">
-                        Al suspender, el sistema cancelará automáticamente las {countEnrolled} reservas y <strong className="text-emerald-300">reembolsará +1 clase a sus bonos de Supabase</strong>.
+                        Al suspender, quedará guardado permanentemente en Supabase, se bloqueará en la App de Alumnos y si hay reservas ({countEnrolled}) se cancelarán y <strong className="text-emerald-300">se reembolsará +1 clase a sus bonos</strong>.
                       </p>
                     </div>
 
@@ -2171,6 +2340,7 @@ export default function ClasesPage() {
                         onChange={(e) => setSuspendModalState(prev => ({ ...prev, reason: e.target.value }))}
                         className="w-full bg-[var(--color-bg)] border border-[var(--color-border)] text-white text-xs rounded-xl px-3 py-2.5 outline-none focus:border-rose-400"
                       >
+                        <option value="Festivo / Vacaciones de Navidad">Festivo / Vacaciones de Navidad</option>
                         <option value="Decisión de Dirección / Imprevisto">Decisión de Dirección / Imprevisto</option>
                         <option value="Baja / Indisposición del Docente">Baja / Indisposición del Docente</option>
                         <option value="Mantenimiento / Obras en Sala">Mantenimiento / Obras en Sala</option>
@@ -2188,7 +2358,7 @@ export default function ClasesPage() {
                       {suspendModalState.isProcessing ? (
                         <>
                           <RefreshCw size={14} className="animate-spin" />
-                          <span>Suspendiendo...</span>
+                          <span>Suspendiendo en la nube...</span>
                         </>
                       ) : (
                         <>
@@ -2203,10 +2373,10 @@ export default function ClasesPage() {
             </div>
 
             {/* Footer */}
-            <div className="p-4 border-t border-[var(--color-border)] bg-[var(--color-bg)] flex justify-end">
+            <div className="p-4 border-t border-[var(--color-border)] bg-[var(--color-bg)] flex justify-end shrink-0">
               <button
                 type="button"
-                onClick={() => setSuspendModalState(prev => ({ ...prev, isOpen: false }))}
+                onClick={() => setSuspendModalState(prev => ({ ...prev, isOpen: false, feedback: null }))}
                 className="px-4 py-2 rounded-xl text-xs font-semibold text-slate-400 hover:text-white hover:bg-slate-800 transition-colors cursor-pointer"
               >
                 Cerrar

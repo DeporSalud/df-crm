@@ -13,6 +13,7 @@ export interface ParsedClassSchedule {
   fechaUnica?: string;
   porFecha: Record<string, string>;
   isOpenClass?: boolean;
+  suspendedDates: Record<string, string>;
 }
 
 const DIAS_SEMANA_INDEX: Record<string, number> = {
@@ -145,14 +146,38 @@ export function stripScheduleMarker(rawProfesor?: string | null): string {
   return str.slice(0, idx).trim();
 }
 
+function normalizeSuspendedDatesInput(input: any): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!input) return out;
+  if (Array.isArray(input)) {
+    for (const item of input) {
+      const cleanDate = extractDateISO(String(item || ""));
+      if (cleanDate) {
+        out[cleanDate] = "Suspendida por Administración";
+      }
+    }
+    return out;
+  }
+  if (typeof input === "object") {
+    for (const [k, v] of Object.entries(input)) {
+      const cleanDate = extractDateISO(k);
+      if (cleanDate) {
+        const cleanReason = stripScheduleMarker(String(v || "")).trim() || "Suspendida por Administración";
+        out[cleanDate] = cleanReason;
+      }
+    }
+  }
+  return out;
+}
+
 export function parseClassSchedule(rawProfesor?: string | null): ParsedClassSchedule {
   if (!rawProfesor) {
-    return { mode: "semanal", baseProfesor: "", porFecha: {} };
+    return { mode: "semanal", baseProfesor: "", porFecha: {}, suspendedDates: {} };
   }
   const str = String(rawProfesor);
   const markerIdx = str.indexOf("||DF_FECHAS:");
   if (markerIdx === -1) {
-    return { mode: "semanal", baseProfesor: str.trim(), porFecha: {} };
+    return { mode: "semanal", baseProfesor: str.trim(), porFecha: {}, suspendedDates: {} };
   }
 
   const cleanVisible = str.slice(0, markerIdx).trim();
@@ -162,12 +187,14 @@ export function parseClassSchedule(rawProfesor?: string | null): ParsedClassSche
     const parsed = JSON.parse(jsonPart);
     const modeRaw = parsed?.m;
     const ocFlag = typeof parsed?.oc === "boolean" ? parsed.oc : undefined;
+    const suspendedDates = normalizeSuspendedDatesInput(parsed?.s);
     if (modeRaw === "fecha_unica" && typeof parsed?.d === "string" && extractDateISO(parsed.d)) {
       return {
         mode: "fecha_unica",
         baseProfesor: cleanVisible || String(parsed?.b || "").trim(),
         fechaUnica: extractDateISO(parsed.d),
         porFecha: {},
+        suspendedDates,
         ...(ocFlag !== undefined ? { isOpenClass: ocFlag } : {}),
       };
     }
@@ -185,22 +212,24 @@ export function parseClassSchedule(rawProfesor?: string | null): ParsedClassSche
         mode: Object.keys(porFecha).length > 0 ? "por_semana" : "semanal",
         baseProfesor: base || Object.values(porFecha)[0] || "",
         porFecha,
+        suspendedDates,
         ...(ocFlag !== undefined ? { isOpenClass: ocFlag } : {}),
       };
     }
-    if (ocFlag !== undefined) {
+    if (ocFlag !== undefined || Object.keys(suspendedDates).length > 0) {
       return {
         mode: "semanal",
         baseProfesor: cleanVisible || String(parsed?.b || "").trim(),
         porFecha: {},
-        isOpenClass: ocFlag,
+        suspendedDates,
+        ...(ocFlag !== undefined ? { isOpenClass: ocFlag } : {}),
       };
     }
   } catch {
     // Fallback limpio al nombre visible sin romper jamás la UI
   }
 
-  return { mode: "semanal", baseProfesor: cleanVisible, porFecha: {} };
+  return { mode: "semanal", baseProfesor: cleanVisible, porFecha: {}, suspendedDates: {} };
 }
 
 export function encodeClassSchedule(params: {
@@ -209,9 +238,19 @@ export function encodeClassSchedule(params: {
   fechaUnica?: string;
   porFecha?: Record<string, string>;
   isOpenClass?: boolean;
+  suspendedDates?: Record<string, string>;
 }): string {
   const cleanBase = stripScheduleMarker(params.baseProfesor).toUpperCase().trim();
   const ocPart = typeof params.isOpenClass === "boolean" ? { oc: params.isOpenClass } : {};
+
+  const sortedSuspEntries = Object.entries(normalizeSuspendedDatesInput(params.suspendedDates))
+    .sort(([a], [b]) => a.localeCompare(b));
+  const suspMap: Record<string, string> = {};
+  for (const [d, reason] of sortedSuspEntries) {
+    suspMap[d] = reason;
+  }
+  const hasSusp = sortedSuspEntries.length > 0;
+  const suspPart = hasSusp ? { s: suspMap } : {};
 
   if (params.mode === "fecha_unica") {
     const cleanDate = extractDateISO(params.fechaUnica);
@@ -221,10 +260,11 @@ export function encodeClassSchedule(params: {
         m: "fecha_unica",
         d: cleanDate,
         ...ocPart,
+        ...suspPart,
       })}`;
     }
-    if (typeof params.isOpenClass === "boolean") {
-      return `${cleanBase}${DF_SCHEDULE_MARKER}${JSON.stringify({ m: "semanal", ...ocPart })}`;
+    if (typeof params.isOpenClass === "boolean" || hasSusp) {
+      return `${cleanBase}${DF_SCHEDULE_MARKER}${JSON.stringify({ m: "semanal", ...ocPart, ...suspPart })}`;
     }
     return cleanBase;
   }
@@ -249,15 +289,63 @@ export function encodeClassSchedule(params: {
         b: fallbackBase,
         f: mapObj,
         ...ocPart,
+        ...suspPart,
       })}`;
     }
   }
 
-  if (typeof params.isOpenClass === "boolean") {
-    return `${cleanBase}${DF_SCHEDULE_MARKER}${JSON.stringify({ m: "semanal", ...ocPart })}`;
+  if (typeof params.isOpenClass === "boolean" || hasSusp) {
+    return `${cleanBase}${DF_SCHEDULE_MARKER}${JSON.stringify({ m: "semanal", ...ocPart, ...suspPart })}`;
   }
 
   return cleanBase;
+}
+
+export function getSuspendedDatesMap(claseOrRawProf: any): Record<string, string> {
+  const sched = parseClassSchedule(extractRawProfesor(claseOrRawProf));
+  return sched.suspendedDates || {};
+}
+
+export function isClassSuspendedOnDate(claseOrRawProf: any, dateISO?: string | null): boolean {
+  const cleanTarget = extractDateISO(dateISO);
+  if (!cleanTarget) return false;
+  const map = getSuspendedDatesMap(claseOrRawProf);
+  return Boolean(map[cleanTarget]);
+}
+
+export function getClassSuspensionReason(claseOrRawProf: any, dateISO?: string | null): string | undefined {
+  const cleanTarget = extractDateISO(dateISO);
+  if (!cleanTarget) return undefined;
+  const map = getSuspendedDatesMap(claseOrRawProf);
+  return map[cleanTarget];
+}
+
+export function withClassDateSuspension(
+  rawProfesor: string | null | undefined,
+  dateISO: string,
+  suspend: boolean,
+  reason: string = "Suspendida por Administración"
+): string {
+  const cleanDate = extractDateISO(dateISO);
+  const parsed = parseClassSchedule(rawProfesor);
+  const nextSuspended: Record<string, string> = { ...(parsed.suspendedDates || {}) };
+
+  if (cleanDate) {
+    if (suspend) {
+      nextSuspended[cleanDate] = stripScheduleMarker(reason).trim() || "Suspendida por Administración";
+    } else {
+      delete nextSuspended[cleanDate];
+    }
+  }
+
+  return encodeClassSchedule({
+    mode: parsed.mode,
+    baseProfesor: parsed.baseProfesor,
+    fechaUnica: parsed.fechaUnica,
+    porFecha: parsed.porFecha,
+    isOpenClass: parsed.isOpenClass,
+    suspendedDates: nextSuspended,
+  });
 }
 
 function extractRawProfesor(claseOrRawProf: any): string {

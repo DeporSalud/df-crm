@@ -38,7 +38,9 @@ import {
   findStudentByCodeOrText,
   resolveClassForCheckIn,
   reconcileBonoConsumptionOnCheckIn,
-  formatSedeName
+  formatSedeName,
+  isSesionSuspendida,
+  hydrateSuspendedSessionsFromClasses
 } from "@/lib/openClassService";
 import AccessDeniedOverlay from "@/components/AccessDeniedOverlay";
 import WebcamScannerModal from "@/components/WebcamScannerModal";
@@ -384,6 +386,7 @@ export default function AdminDashboardRecepcion() {
 
       let openList: any[] = [];
       if (dbOpenClasses && dbOpenClasses.length > 0) {
+        hydrateSuspendedSessionsFromClasses(dbOpenClasses, { replaceAll: true });
         openList = dbOpenClasses.filter((c: any) => {
           return (
             isOpenClassCuadrante(c) ||
@@ -1333,13 +1336,16 @@ export default function AdminDashboardRecepcion() {
                       const isSelected = selectedClaseId === clase.id;
                       const todayISO = cleanDateISO(new Date().toISOString());
                       const reservasCount = isOC ? getSesionReservasCount(clase.id, todayISO) : 0;
+                      const isSuspendedToday = isSesionSuspendida(clase.id, todayISO, clase);
 
                       return (
                         <div 
                           key={clase.id}
                           onClick={() => setSelectedClaseId(clase.id)}
                           className={`p-3.5 rounded-xl border-2 cursor-pointer transition-all ${
-                            isSelected 
+                            isSuspendedToday
+                              ? 'border-rose-500/50 bg-rose-950/20'
+                              : isSelected 
                               ? 'border-[var(--color-primary)] bg-[var(--color-primary)]/10 shadow-md' 
                               : 'border-[var(--color-border)] bg-[var(--color-bg)] hover:border-[var(--color-primary)]/50'
                           }`}
@@ -1350,6 +1356,11 @@ export default function AdminDashboardRecepcion() {
                               {isOC && (
                                 <span className="text-[9.5px] font-bold px-1.5 py-0.5 rounded bg-cyan-500/15 text-cyan-300 border border-cyan-500/30">
                                   🌟 Open Class
+                                </span>
+                              )}
+                              {isSuspendedToday && (
+                                <span className="text-[9.5px] font-bold px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-300 border border-rose-500/40">
+                                  Suspendida
                                 </span>
                               )}
                             </div>
@@ -1508,6 +1519,7 @@ export default function AdminDashboardRecepcion() {
                       const formattedDate = formatFullCalendarDate(selectedCalendarDay);
                       const isFull = reservasCount >= maxCapacity;
                       const isSelected = selectedClaseId === clase.id;
+                      const isSuspended = isSesionSuspendida(clase.id, selectedCalendarDay.dateISO, clase);
                       const pct = Math.min(100, Math.round((reservasCount / maxCapacity) * 100));
 
                       return (
@@ -1521,7 +1533,9 @@ export default function AdminDashboardRecepcion() {
                             });
                           }}
                           className={`p-3.5 rounded-xl border-2 transition-all cursor-pointer ${
-                            isSelected
+                            isSuspended
+                              ? "border-rose-500/50 bg-rose-950/25 shadow-lg shadow-rose-950/20"
+                              : isSelected
                               ? "border-cyan-400 bg-cyan-950/25 shadow-lg shadow-cyan-950/30"
                               : "border-[var(--color-border)] bg-[var(--color-bg)] hover:border-cyan-500/50"
                           }`}
@@ -1532,9 +1546,16 @@ export default function AdminDashboardRecepcion() {
                               <span className="text-[9.5px] font-mono font-bold text-cyan-400 uppercase tracking-wider block truncate">
                                 Studio 2 Paseo Castilla • {clase.sala || "Sala 1"}
                               </span>
-                              <h4 className="font-bold text-xs sm:text-sm text-white mt-0.5 truncate">
-                                {clase.nombre_clase}
-                              </h4>
+                              <div className="flex items-center gap-1.5 flex-wrap mt-0.5">
+                                <h4 className="font-bold text-xs sm:text-sm text-white truncate">
+                                  {clase.nombre_clase}
+                                </h4>
+                                {isSuspended && (
+                                  <span className="text-[9.5px] font-bold px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-300 border border-rose-500/40 whitespace-nowrap">
+                                    Suspendida
+                                  </span>
+                                )}
+                              </div>
                             </div>
                             <span className="text-xs font-mono font-bold text-cyan-300 px-2 py-0.5 rounded bg-cyan-500/10 border border-cyan-500/20 shrink-0">
                               {clase.hora_inicio} - {clase.hora_fin}
