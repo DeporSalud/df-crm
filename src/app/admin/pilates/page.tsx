@@ -37,6 +37,10 @@ import {
   ArrowDown,
   MapPin,
   Landmark,
+  MessageCircle,
+  Copy,
+  Check,
+  Loader2,
 } from "lucide-react";
 import { isRealtimeSyncConnected, subscribeSyncEvent } from "@/lib/syncEventBus";
 import PilatesBrandLockup from "@/components/PilatesBrandLockup";
@@ -189,6 +193,12 @@ export default function SoloPilatesPage() {
 
   // --- QR Modal Target ---
   const [qrStudent, setQrStudent] = useState<PilatesStudent | null>(null);
+  const [waMagicLoading, setWaMagicLoading] = useState(false);
+  const [copyLinkDone, setCopyLinkDone] = useState(false);
+  const [qrModalNotice, setQrModalNotice] = useState<{
+    tone: "success" | "error";
+    text: string;
+  } | null>(null);
 
   // --- Cobro / Renewal Form State ---
   const [cobroStudentId, setCobroStudentId] = useState("");
@@ -488,10 +498,20 @@ export default function SoloPilatesPage() {
   );
 
   // --- Handlers: Security Lock ---
-  const handleUnlockSubmit = (e: React.FormEvent) => {
+  const handleUnlockSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setPinError("");
-    if (verifyPilatesPin(pinInput)) {
+    const pinToVerify = pinInput;
+    if (verifyPilatesPin(pinToVerify)) {
+      try {
+        await fetch("/api/pilates/session", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ pin: pinToVerify }),
+        });
+      } catch {
+        // Offline / local fallback: UI unlocked locally
+      }
       setIsUnlocked(true);
       setPinInput("");
       refreshAllPilatesData();
@@ -503,6 +523,7 @@ export default function SoloPilatesPage() {
   };
 
   const handleLockClick = () => {
+    fetch("/api/pilates/session", { method: "DELETE" }).catch(() => {});
     lockPilatesSession();
     setIsUnlocked(false);
     setPinInput("");
@@ -616,9 +637,102 @@ export default function SoloPilatesPage() {
   // --- Handlers: QR Viewer & Download ---
   const openQrViewerModal = (student: PilatesStudent) => {
     setQrStudent(student);
+    setQrModalNotice(null);
+    setCopyLinkDone(false);
     setTimeout(() => {
       qrDialogRef.current?.showModal();
     }, 0);
+  };
+
+  const requestStudentMagicLink = async (student: PilatesStudent) => {
+    const res = await fetch("/api/pilates/magic-link", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        studentId: student.id,
+        codigoQr: student.codigo_qr,
+        nombre: student.nombre_completo,
+        telefono: student.telefono,
+      }),
+    });
+    const data = await res.json().catch(() => null);
+    if (res.status === 401) {
+      setQrModalNotice({
+        tone: "error",
+        text: "Vuelve a desbloquear con el PIN de Solo Pilates para emitir enlaces firmados.",
+      });
+      return null;
+    }
+    if (!res.ok || !data?.ok) {
+      setQrModalNotice({
+        tone: "error",
+        text: data?.error || "No se pudo generar el enlace directo del pase.",
+      });
+      return null;
+    }
+    return data as {
+      ok: true;
+      magicUrl: string;
+      whatsappUrl: string | null;
+      phoneDigits: string;
+      message: string;
+    };
+  };
+
+  const handleSendPassWhatsApp = async () => {
+    if (!qrStudent || waMagicLoading) return;
+    setWaMagicLoading(true);
+    setQrModalNotice(null);
+    try {
+      const data = await requestStudentMagicLink(qrStudent);
+      if (!data) return;
+
+      if (!data.whatsappUrl) {
+        setQrModalNotice({
+          tone: "error",
+          text: "Este alumno no tiene teléfono móvil válido en su ficha. Puedes usar «Copiar enlace directo» o añadir su móvil.",
+        });
+        return;
+      }
+
+      window.open(data.whatsappUrl, "_blank", "noopener,noreferrer");
+      setQrModalNotice({
+        tone: "success",
+        text: `WhatsApp listo para ${qrStudent.nombre_completo} (+34 ${data.phoneDigits}).`,
+      });
+    } finally {
+      setWaMagicLoading(false);
+    }
+  };
+
+  const handleCopyMagicLink = async () => {
+    if (!qrStudent || waMagicLoading) return;
+    setWaMagicLoading(true);
+    setQrModalNotice(null);
+    try {
+      const data = await requestStudentMagicLink(qrStudent);
+      if (!data) return;
+
+      try {
+        await navigator.clipboard.writeText(data.magicUrl);
+      } catch {
+        // Fallback clipboard
+        const ta = document.createElement("textarea");
+        ta.value = data.magicUrl;
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand("copy");
+        document.body.removeChild(ta);
+      }
+      setCopyLinkDone(true);
+      setQrModalNotice({
+        tone: "success",
+        text: "Enlace directo copiado. Al abrirlo el alumno verá su QR sin escribir nada.",
+      });
+      setTimeout(() => setCopyLinkDone(false), 3000);
+    } finally {
+      setWaMagicLoading(false);
+    }
   };
 
   const loadBrandImage = (src: string): Promise<HTMLImageElement | null> =>
@@ -3639,10 +3753,10 @@ export default function SoloPilatesPage() {
       <dialog
         ref={qrDialogRef}
         aria-labelledby={qrDialogTitleId}
-        className="m-auto w-[92vw] max-w-md rounded-3xl border border-[var(--color-border)] bg-[var(--color-bg-card)] p-0 text-[var(--color-text-body)] shadow-2xl backdrop:bg-slate-950/75 backdrop:backdrop-blur-sm"
+        className="m-auto w-[92vw] max-w-md max-h-[92dvh] overflow-y-auto rounded-3xl border border-[var(--color-border)] bg-[var(--color-bg-card)] p-0 text-[var(--color-text-body)] shadow-2xl backdrop:bg-slate-950/75 backdrop:backdrop-blur-sm"
       >
         {qrStudent && (
-          <div className="p-6 text-center space-y-4">
+          <div className="p-5 text-center space-y-3">
             <div className="flex items-center justify-between">
               <span className="text-[11px] font-bold uppercase tracking-wider text-teal-600 dark:text-teal-400">
                 Pase Personal QR · Horario Libre 24h
@@ -3658,28 +3772,28 @@ export default function SoloPilatesPage() {
             </div>
 
             {/* Tarjeta visual de Pase QR con branding oficial (ezg pilates GRANDE arriba + Deporsalud PEQUEÑITO abajo) */}
-            <div className="rounded-3xl bg-white border border-slate-200 px-5 py-5 shadow-md space-y-3.5 text-slate-900">
+            <div className="rounded-3xl bg-white border border-slate-200 px-4 py-4 shadow-md space-y-2.5 text-slate-900">
               {/* eslint-disable-next-line @next/next/no-img-element */}
               <img
                 src="/logos/ezg-pilates.png"
                 alt="EZG Pilates"
-                className="h-14 w-auto max-w-[200px] mx-auto object-contain"
+                className="h-12 w-auto max-w-[180px] mx-auto object-contain"
               />
 
               <h2
                 id={qrDialogTitleId}
-                className="text-lg font-extrabold text-slate-900 leading-snug break-words"
+                className="text-base sm:text-lg font-extrabold text-slate-900 leading-snug break-words"
               >
                 {qrStudent.nombre_completo}
               </h2>
 
               <div
                 ref={qrCanvasWrapperRef}
-                className="mx-auto inline-flex items-center justify-center rounded-2xl bg-white p-3.5 shadow-inner border border-slate-200"
+                className="mx-auto inline-flex items-center justify-center rounded-2xl bg-white p-3 shadow-inner border border-slate-200"
               >
                 <QRCodeCanvas
                   value={qrStudent.codigo_qr}
-                  size={200}
+                  size={176}
                   level="H"
                   marginSize={2}
                 />
@@ -3694,35 +3808,74 @@ export default function SoloPilatesPage() {
                 </p>
               </div>
 
-              <div className="pt-2.5 border-t border-slate-200 flex flex-col items-center gap-1">
+              <div className="pt-2 border-t border-slate-200 flex flex-col items-center gap-1">
                 {/* eslint-disable-next-line @next/next/no-img-element */}
                 <img
                   src="/logos/deporsalud.png"
                   alt="Deporsalud"
-                  className="h-3.5 w-auto max-w-[115px] object-contain opacity-95"
+                  className="h-3 w-auto max-w-[105px] object-contain opacity-95"
                 />
               </div>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
+            {qrModalNotice && (
+              <div
+                role={qrModalNotice.tone === "error" ? "alert" : "status"}
+                className={`rounded-xl px-3.5 py-2.5 text-xs font-semibold text-left border ${
+                  qrModalNotice.tone === "error"
+                    ? "bg-red-50 border-red-200 text-red-800 dark:bg-red-950/40 dark:border-red-800/60 dark:text-red-200"
+                    : "bg-emerald-50 border-emerald-200 text-emerald-800 dark:bg-emerald-950/40 dark:border-emerald-800/60 dark:text-emerald-200"
+                }`}
+              >
+                {qrModalNotice.text}
+              </div>
+            )}
+
+            <div className="space-y-2.5 pt-1">
               <button
                 type="button"
-                onClick={handleDownloadQrPng}
-                className="inline-flex items-center justify-center gap-2 rounded-xl bg-teal-600 hover:bg-teal-500 text-white font-bold px-4 py-2.5 text-xs cursor-pointer"
+                onClick={handleSendPassWhatsApp}
+                disabled={waMagicLoading}
+                className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-[#16a34a] hover:bg-[#15803d] text-white font-bold px-4 py-3 text-xs sm:text-sm shadow-sm cursor-pointer disabled:opacity-65 transition"
               >
-                <Download size={15} />
-                <span>Descargar PNG</span>
+                {waMagicLoading ? (
+                  <Loader2 size={16} className="animate-spin" />
+                ) : (
+                  <MessageCircle size={16} />
+                )}
+                <span>Enviar pase por WhatsApp</span>
               </button>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <button
+                  type="button"
+                  onClick={handleDownloadQrPng}
+                  className="inline-flex items-center justify-center gap-2 rounded-xl bg-teal-600 hover:bg-teal-500 text-white font-bold px-4 py-2.5 text-xs cursor-pointer"
+                >
+                  <Download size={15} />
+                  <span>Descargar PNG</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    qrDialogRef.current?.close();
+                    handleTriggerLiveScan(qrStudent);
+                  }}
+                  className="inline-flex items-center justify-center gap-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold px-4 py-2.5 text-xs cursor-pointer"
+                >
+                  <Play size={15} />
+                  <span>Probar Escaneo 24h</span>
+                </button>
+              </div>
+
               <button
                 type="button"
-                onClick={() => {
-                  qrDialogRef.current?.close();
-                  handleTriggerLiveScan(qrStudent);
-                }}
-                className="inline-flex items-center justify-center gap-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold px-4 py-2.5 text-xs cursor-pointer"
+                onClick={handleCopyMagicLink}
+                disabled={waMagicLoading}
+                className="w-full inline-flex items-center justify-center gap-1.5 rounded-xl border border-[var(--color-border)] bg-[var(--color-bg)] hover:bg-[var(--color-bg-hover)] text-[var(--color-text-secondary)] hover:text-[var(--color-text-title)] font-semibold px-3 py-2 text-xs cursor-pointer disabled:opacity-65 transition"
               >
-                <Play size={15} />
-                <span>Probar Escaneo 24h</span>
+                {copyLinkDone ? <Check size={14} className="text-emerald-500" /> : <Copy size={14} />}
+                <span>{copyLinkDone ? "Enlace directo copiado" : "Copiar enlace directo sin clave"}</span>
               </button>
             </div>
           </div>
