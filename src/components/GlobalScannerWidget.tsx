@@ -29,6 +29,7 @@ import { playSawtoothAlarm, playSuccessChime } from "@/lib/soundUtils";
 import { publishSyncEvent, subscribeSyncEvent, getClientInstanceId } from "@/lib/syncEventBus";
 import {
   PilatesCheckInEvent,
+  extractPilatesCodeCandidate,
   findPilatesStudentByCode,
   getPilatesDeviceId,
   getPilatesSecurityConfig,
@@ -57,6 +58,18 @@ export interface ScanEntranceEvent {
   status: "success" | "error" | "denied";
   mensaje?: string;
   nfcToken?: string;
+}
+
+function normalizeHardwarePrefixCode(rawInput: string): string {
+  const trimmed = String(rawInput || "").trim();
+  if (!trimmed) return "";
+  if (isExplicitPilatesCode(trimmed)) {
+    return extractPilatesCodeCandidate(trimmed);
+  }
+  if (/^(DF|POLE)[\s\-\u2013\u2014'’´`\/_?¡]/i.test(trimmed)) {
+    return trimmed.replace(/[\u2013\u2014'’´`\/?¡_]/g, "-").replace(/-{2,}/g, "-");
+  }
+  return trimmed;
 }
 
 export default function GlobalScannerWidget() {
@@ -267,6 +280,7 @@ export default function GlobalScannerWidget() {
 
     // 0. Intercepción Prioritaria Solo Pilates (Horario Libre 24h • Cero sirenas rojas)
     if (isExplicitPilatesCode(raw) || findPilatesStudentByCode(raw)) {
+      const normalizedPilCode = extractPilatesCodeCandidate(raw);
       setIsProcessing(true);
       try {
         const pilRes = await processPilatesScan(raw);
@@ -290,8 +304,8 @@ export default function GlobalScannerWidget() {
               year: "numeric",
             }),
             status: "error",
-            mensaje: `El código ${raw} aún no está vinculado a ninguna ficha en Solo Pilates.`,
-            nfcToken: raw,
+            mensaje: `El código ${normalizedPilCode} aún no está vinculado a ninguna ficha en Solo Pilates.`,
+            nfcToken: normalizedPilCode,
           };
           showNotification(warnEvt);
           return;
@@ -305,8 +319,10 @@ export default function GlobalScannerWidget() {
       }
     }
 
+    const normalizedCode = normalizeHardwarePrefixCode(raw);
+
     // R1.3: Debounce robusto >= 2.5s vía HardwareScannerDebouncer
-    const debounceRes = debouncerRef.current.processScan(raw);
+    const debounceRes = debouncerRef.current.processScan(normalizedCode);
     if (!debounceRes.accepted) {
       return;
     }
@@ -325,7 +341,7 @@ export default function GlobalScannerWidget() {
     });
 
     try {
-      const student = await findStudent(raw);
+      const student = await findStudent(normalizedCode);
 
       if (!student) {
         playFeedbackSound("error");
@@ -519,57 +535,87 @@ export default function GlobalScannerWidget() {
   // Canal B: Teclado Hardware Wedge (interceptar si el escáner escribe caracteres directamente)
   useEffect(() => {
     let keyBuffer = "";
-    let lastKeyTime = Date.now();
+    let lastKeyTime = 0;
+    let fastKeyCount = 0;
 
     const handleKeyDown = (e: KeyboardEvent) => {
       const now = Date.now();
       const target = e.target as HTMLElement | null;
       if (target && typeof target.closest === "function" && target.closest('[data-ignore-scanner="true"]')) {
         keyBuffer = "";
+        fastKeyCount = 0;
         return;
       }
-      const isInput = target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA");
+      const isInput = Boolean(target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA"));
 
-      // Si el tiempo entre teclas es muy rápido (< 50ms), es característico de un lector hardware
-      const isFastScan = (now - lastKeyTime) < 60;
+      const gap = lastKeyTime > 0 ? now - lastKeyTime : Number.POSITIVE_INFINITY;
+      // Si el tiempo entre teclas es muy rápido (< 60ms), es característico de un lector hardware
+      const isFastScan = gap < 60;
       lastKeyTime = now;
 
       if (e.key === "Enter") {
         if (keyBuffer.trim().length >= 4) {
           const codeToProcess = keyBuffer.trim();
+          const wasRapidBurst = fastKeyCount >= 3;
           keyBuffer = "";
+          fastKeyCount = 0;
           const upper = codeToProcess.toUpperCase();
+          // Reconocer prefijos de lector HID US/ES: PIL', PIL-, PIL/, PIL1282, DF', DF-, POLE', POLE-
+          const isKnownScannerPrefix =
+            /^(PIL|DF|POLE)([\s\-\u2013\u2014'’´`\/_?¡]|\d)/i.test(upper) ||
+            upper.startsWith("DF'") ||
+            upper.startsWith("PIL'") ||
+            upper.startsWith("POLE'") ||
+            upper.startsWith("DF-") ||
+            upper.startsWith("PIL-") ||
+            upper.startsWith("POLE-");
           // En modo Kiosco/TPV sin foco en un input (!isInput), o cuando es ráfaga rápida / prefijo QR conocido
           if (
             !isInput ||
             isFastScan ||
-            upper.startsWith("DF") ||
-            upper.startsWith("PIL") ||
-            upper.startsWith("POLE")
+            wasRapidBurst ||
+            isKnownScannerPrefix
           ) {
             e.preventDefault();
             e.stopPropagation();
-            handleGlobalScan(codeToProcess);
+            handleGlobalScan(normalizeHardwarePrefixCode(codeToProcess));
           }
         } else {
           keyBuffer = "";
+          fastKeyCount = 0;
         }
         return;
       }
 
-      // Solo acumular teclas de caracteres imprimibles
+      // Solo acumular teclas de caracteres imprimibles (incluyendo ' ’ ´ ` / ? ¡ en layout ES)
       if (e.key.length === 1 && !e.ctrlKey && !e.altKey && !e.metaKey) {
-        if (!isInput || isFastScan) {
-          keyBuffer += e.key;
+        if (!isInput) {
+          if (gap > 450) {
+            keyBuffer = e.key;
+            fastKeyCount = 0;
+          } else {
+            keyBuffer += e.key;
+            if (isFastScan) fastKeyCount += 1;
+          }
+        } else {
+          // Conservar el 1er carácter al inicio de una ráfaga en input para no perder la "P" de "PIL'1282"
+          if (isFastScan) {
+            keyBuffer += e.key;
+            fastKeyCount += 1;
+          } else {
+            keyBuffer = e.key;
+            fastKeyCount = 0;
+          }
         }
       }
 
-      // Resetear buffer si pasa más de 400ms sin teclas
+      // Resetear buffer si pasa más de 450ms sin teclas
       setTimeout(() => {
-        if (Date.now() - lastKeyTime > 400 && keyBuffer.length > 0) {
+        if (Date.now() - lastKeyTime > 450 && keyBuffer.length > 0) {
           keyBuffer = "";
+          fastKeyCount = 0;
         }
-      }, 450);
+      }, 500);
     };
 
     // Canal C: Custom Events y postMessage desde el puente
@@ -779,6 +825,7 @@ export default function GlobalScannerWidget() {
                 <div className="relative flex-1">
                   <input
                     type="text"
+                    data-ignore-scanner="true"
                     placeholder="Escanear o teclear código QR, DNI o Token..."
                     value={manualInput}
                     onChange={(e) => setManualInput(e.target.value)}

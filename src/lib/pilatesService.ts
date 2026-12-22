@@ -1424,6 +1424,62 @@ async function syncPilatesStudentToCloudIfEnabled(student: PilatesStudent): Prom
   }
 }
 
+function mapSupabaseRowToPilatesStudent(row: any): PilatesStudent {
+  let meta: any = {};
+  const dir = String(row.direccion || "");
+  if (dir.startsWith(PILATES_META_PREFIX)) {
+    try {
+      meta = JSON.parse(dir.slice(PILATES_META_PREFIX.length));
+    } catch {}
+  }
+  const fullName = String(row.nombre_completo || "").trim();
+  const parts = fullName.split(/\s+/);
+  const nombre = parts[0] || "";
+  const apellidos = parts.slice(1).join(" ");
+  const rawPlan = String(meta.tipo_plan || row.plan_activo || "").replace(/^Solo Pilates\s*·\s*/i, "");
+  const preset =
+    PILATES_PLAN_PRESETS.find((p) => p.id === rawPlan) ||
+    PILATES_PLAN_PRESETS.find((p) => p.id === "Suelo · 8 Clases (Mañana)") ||
+    PILATES_PLAN_PRESETS[0];
+
+  const isBaja = row.estado === "Baja";
+  const codigoQr = String(meta.codigo_qr || row.nfc_token || "PIL-1001").trim();
+
+  return {
+    id: row.id,
+    codigo_qr: codigoQr,
+    num_socio: meta.num_socio || codigoQr.replace(/^PIL-/i, ""),
+    nombre,
+    apellidos,
+    nombre_completo: fullName,
+    dni: row.dni || "",
+    telefono: row.telefono || "",
+    email: row.email || "",
+    foto_url: meta.foto_url || "",
+    tipo_plan: meta.tipo_plan || preset.id,
+    es_bono: typeof meta.es_bono === "boolean" ? meta.es_bono : preset.esBono,
+    importe_cuota: Number(meta.importe_cuota ?? preset.importeSugerido),
+    sesiones_restantes:
+      typeof row.clases_restantes === "number"
+        ? row.clases_restantes
+        : isBaja
+        ? 0
+        : preset.sesionesIncluidas,
+    sesiones_totales_bono: preset.sesionesIncluidas ?? meta.sesiones_totales_bono ?? null,
+    metodo_pago: meta.metodo_pago || "TPV",
+    iban: meta.iban || "",
+    estado: isBaja ? "Baja" : "Activo",
+    estado_cuota: isBaja ? "Baja" : meta.estado_cuota || "Al día",
+    ultimo_mes_pagado: meta.ultimo_mes_pagado || getCurrentYearMonth(),
+    notas_salud: meta.notas_salud || "",
+    fecha_alta: meta.fecha_alta || "",
+    fecha_baja: meta.fecha_baja || "",
+    matriculado: Boolean(meta.matriculado),
+    creado_en: row.creado_en || new Date().toISOString(),
+    actualizado_en: new Date().toISOString(),
+  };
+}
+
 export async function syncPilatesFromCloudIfEnabled(): Promise<PilatesStudent[]> {
   const local = getPilatesStudents();
   if (!isPilatesCloudDbEnabled()) return local;
@@ -1449,61 +1505,7 @@ export async function syncPilatesFromCloudIfEnabled(): Promise<PilatesStudent[]>
 
     if (allRows.length === 0) return local;
 
-    const mapped: PilatesStudent[] = allRows.map((row: any) => {
-      let meta: any = {};
-      const dir = String(row.direccion || "");
-      if (dir.startsWith(PILATES_META_PREFIX)) {
-        try {
-          meta = JSON.parse(dir.slice(PILATES_META_PREFIX.length));
-        } catch {}
-      }
-      const fullName = String(row.nombre_completo || "").trim();
-      const parts = fullName.split(/\s+/);
-      const nombre = parts[0] || "";
-      const apellidos = parts.slice(1).join(" ");
-      const rawPlan = String(meta.tipo_plan || row.plan_activo || "").replace(/^Solo Pilates\s*·\s*/i, "");
-      const preset =
-        PILATES_PLAN_PRESETS.find((p) => p.id === rawPlan) ||
-        PILATES_PLAN_PRESETS.find((p) => p.id === "Suelo · 8 Clases (Mañana)") ||
-        PILATES_PLAN_PRESETS[0];
-
-      const isBaja = row.estado === "Baja";
-      const codigoQr = String(meta.codigo_qr || row.nfc_token || "PIL-1001").trim();
-
-      return {
-        id: row.id,
-        codigo_qr: codigoQr,
-        num_socio: meta.num_socio || codigoQr.replace(/^PIL-/i, ""),
-        nombre,
-        apellidos,
-        nombre_completo: fullName,
-        dni: row.dni || "",
-        telefono: row.telefono || "",
-        email: row.email || "",
-        foto_url: meta.foto_url || "",
-        tipo_plan: meta.tipo_plan || preset.id,
-        es_bono: typeof meta.es_bono === "boolean" ? meta.es_bono : preset.esBono,
-        importe_cuota: Number(meta.importe_cuota ?? preset.importeSugerido),
-        sesiones_restantes:
-          typeof row.clases_restantes === "number"
-            ? row.clases_restantes
-            : isBaja
-            ? 0
-            : preset.sesionesIncluidas,
-        sesiones_totales_bono: preset.sesionesIncluidas ?? meta.sesiones_totales_bono ?? null,
-        metodo_pago: meta.metodo_pago || "TPV",
-        iban: meta.iban || "",
-        estado: isBaja ? "Baja" : "Activo",
-        estado_cuota: isBaja ? "Baja" : meta.estado_cuota || "Al día",
-        ultimo_mes_pagado: meta.ultimo_mes_pagado || getCurrentYearMonth(),
-        notas_salud: meta.notas_salud || "",
-        fecha_alta: meta.fecha_alta || "",
-        fecha_baja: meta.fecha_baja || "",
-        matriculado: Boolean(meta.matriculado),
-        creado_en: row.creado_en || new Date().toISOString(),
-        actualizado_en: new Date().toISOString(),
-      };
-    });
+    const mapped: PilatesStudent[] = allRows.map(mapSupabaseRowToPilatesStudent);
 
     const sorted = sortPilatesStudentsBySocioDesc(mapped);
     if (sorted.length > 0) {
@@ -1779,9 +1781,14 @@ export function extractPilatesCodeCandidate(rawInput: string): string {
   const trimmed = String(rawInput || "").trim();
   if (!trimmed) return "";
 
-  // Soportar URLs con código embebido (ej: ?qr=PIL-1319 o /PIL-1)
-  const pilMatch = trimmed.toUpperCase().match(/\b(PIL-\d{1,8}(?:-\d+)?)\b/);
-  if (pilMatch) return pilMatch[1];
+  // Soportar cualquier separador generado por lectores USB HID (layout US sobre teclado ES):
+  // ', ’, ´, `, /, _, ?, ¡, -, –, —, espacio o pegado (PIL1282), incluso embebido en URLs (?qr=PIL'1282)
+  const pilMatch = trimmed.match(
+    /\bPIL[\s\-\u2013\u2014'’´`\/_?¡]{0,2}0*(\d{1,8})(?:[\-\u2013\u2014'’´`\/_?¡](\d+))?\b/i
+  );
+  if (pilMatch) {
+    return pilMatch[2] ? `PIL-${pilMatch[1]}-${pilMatch[2]}` : `PIL-${pilMatch[1]}`;
+  }
 
   return trimmed;
 }
@@ -1808,7 +1815,131 @@ export function findPilatesStudentByCode(rawCode: string): PilatesStudent | null
 
 export function isExplicitPilatesCode(rawCode: string): boolean {
   const clean = extractPilatesCodeCandidate(rawCode).toUpperCase();
-  return clean.startsWith("PIL-");
+  return /^PIL-\d+(?:-\d+)?$/.test(clean) || clean.startsWith("PIL-");
+}
+
+/**
+ * Fallback live contra Supabase cuando un PC de recepción aún no abrió /admin/pilates
+ * (caché local vacía o desactualizada). Hidrata el alumno y sus asistencias del mes
+ * en localStorage antes de completar el check-in en verde.
+ */
+async function fetchPilatesStudentFromCloudByCode(
+  rawCandidate: string
+): Promise<PilatesStudent | null> {
+  if (!isPilatesCloudDbEnabled()) return null;
+
+  const clean = extractPilatesCodeCandidate(rawCandidate);
+  if (!clean) return null;
+  const upper = clean.toUpperCase();
+
+  const nfcCandidates = new Set<string>([upper]);
+  const numMatch = upper.match(/^PIL-0*(\d+)$/);
+  if (numMatch) {
+    const digits = numMatch[1];
+    nfcCandidates.add(`PIL-${digits}`);
+    if (digits.length < 4) {
+      nfcCandidates.add(`PIL-${digits.padStart(4, "0")}`);
+    }
+    if (digits.length < 3) {
+      nfcCandidates.add(`PIL-${digits.padStart(3, "0")}`);
+    }
+  }
+
+  try {
+    const { data: fastRows, error } = await supabase
+      .from("alumnos")
+      .select("*")
+      .eq("sede", "pilates")
+      .in("nfc_token", Array.from(nfcCandidates))
+      .limit(5);
+
+    if (!error && Array.isArray(fastRows) && fastRows.length > 0) {
+      const preferredRow =
+        fastRows.find((r: any) => String(r?.estado || "") === "Activo") || fastRows[0];
+      const student = mapSupabaseRowToPilatesStudent(preferredRow);
+
+      // Hidratar caché local de alumnos sin perder los ya existentes
+      const existing = getPilatesStudents();
+      const idx = existing.findIndex((s) => s.id === student.id);
+      const nextStudents =
+        idx >= 0
+          ? existing.map((s, i) => (i === idx ? student : s))
+          : sortPilatesStudentsBySocioDesc([student, ...existing]);
+      writePilatesStudentsLocal(nextStudents, false);
+
+      // Hidratar asistencias del mes en curso para este alumno si no estaban en localStorage
+      try {
+        const now = new Date();
+        const monthStartIso = new Date(now.getFullYear(), now.getMonth(), 1).toISOString();
+        const { data: attRows } = await supabase
+          .from("asistencias")
+          .select("id, alumno_id, fecha_hora")
+          .eq("alumno_id", student.id)
+          .gte("fecha_hora", monthStartIso)
+          .order("fecha_hora", { ascending: false })
+          .limit(50);
+
+        if (Array.isArray(attRows) && attRows.length > 0) {
+          const localAtt = getPilatesAttendances();
+          const mergedAtt = [...localAtt];
+          let added = false;
+
+          for (const row of attRows) {
+            const rowTimeMs = new Date(row.fecha_hora).getTime();
+            if (isNaN(rowTimeMs)) continue;
+            const exists = mergedAtt.some(
+              (loc) =>
+                loc.alumno_id === student.id &&
+                Math.abs(new Date(loc.fecha_hora).getTime() - rowTimeMs) < 5000
+            );
+            if (!exists) {
+              const dt = new Date(rowTimeMs);
+              const exitDt = new Date(rowTimeMs + PILATES_SESSION_DURATION_MS);
+              const fechaIso = `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, "0")}-${String(dt.getDate()).padStart(2, "0")}`;
+              const periodoMes = `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, "0")}`;
+              mergedAtt.push({
+                id: String(row.id || `pil_att_db_${rowTimeMs}`),
+                alumno_id: student.id,
+                alumno_nombre: student.nombre_completo,
+                codigo_qr: student.codigo_qr,
+                fecha_hora: dt.toISOString(),
+                fecha_iso: fechaIso,
+                hora_corta: dt.toLocaleTimeString("es-ES", {
+                  hour: "2-digit",
+                  minute: "2-digit",
+                  second: "2-digit",
+                }),
+                hora_salida_prevista: exitDt.toLocaleTimeString("es-ES", {
+                  hour: "2-digit",
+                  minute: "2-digit",
+                }),
+                periodo_mes: periodoMes,
+                tipo_plan: student.tipo_plan,
+                sesiones_restantes_tras_entrada: student.sesiones_restantes,
+                aviso_renovacion: student.estado_cuota === "Renovación Pendiente",
+                origen_pc: "Nube / Recepción",
+              });
+              added = true;
+            }
+          }
+
+          if (added) {
+            mergedAtt.sort((a, b) => (b.fecha_hora || "").localeCompare(a.fecha_hora || ""));
+            writePilatesAttendancesLocal(mergedAtt, false);
+          }
+        }
+      } catch {}
+
+      return student;
+    }
+
+    // Segundo nivel de respaldo: sincronización completa desde Supabase si no coincidió nfc_token directo
+    await syncPilatesFromCloudIfEnabled();
+    return findPilatesStudentByCode(clean);
+  } catch (err) {
+    console.warn("[PilatesService] Fallback live Supabase falló:", err);
+    return null;
+  }
 }
 
 export interface ProcessPilatesScanResult {
@@ -1825,7 +1956,10 @@ export async function processPilatesScan(
   const candidate = extractPilatesCodeCandidate(rawCode);
   if (!candidate) return { matched: false };
 
-  const student = findPilatesStudentByCode(candidate);
+  let student = findPilatesStudentByCode(candidate);
+  if (!student && isExplicitPilatesCode(candidate)) {
+    student = await fetchPilatesStudentFromCloudByCode(candidate);
+  }
   if (!student) {
     if (isExplicitPilatesCode(candidate)) {
       return { matched: true, notFoundPilatesCode: true };

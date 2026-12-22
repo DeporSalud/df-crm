@@ -1697,6 +1697,7 @@ export default function AdminDashboardRecepcion() {
               <input 
                 ref={qrInputRef}
                 type="text"
+                data-ignore-scanner="true"
                 value={qrCode}
                 onChange={(e) => {
                   const val = e.target.value;
@@ -1705,6 +1706,26 @@ export default function AdminDashboardRecepcion() {
                     const cleanVal = val.replace(/[\r\n]/g, '').trim();
                     setQrCode(cleanVal);
                     if (cleanVal) {
+                      if (isExplicitPilatesCode(cleanVal) || findPilatesStudentByCode(cleanVal)) {
+                        processPilatesScan(cleanVal).then((pilRes) => {
+                          setQrCode("");
+                          if (pilRes.event) {
+                            playSuccessSound();
+                            setFlashState("success");
+                            setTimeout(() => setFlashState(null), 1500);
+                            setStatusMessage({
+                              type: "success",
+                              text: `✅ Acceso Libre 24h registrado · ${pilRes.event.nombreCompleto} (${pilRes.event.mensajeEstado})`,
+                            });
+                          } else if (pilRes.notFoundPilatesCode) {
+                            setStatusMessage({
+                              type: "error",
+                              text: `Código Pilates (${cleanVal}) no asignado todavía en Solo Pilates.`,
+                            });
+                          }
+                        });
+                        return;
+                      }
                       const debounceRes = debouncerRef.current.processScan(cleanVal);
                       if (!debounceRes.accepted) {
                         setQrCode("");

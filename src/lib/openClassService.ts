@@ -1792,7 +1792,10 @@ export async function findStudentByCodeOrText(rawCode: string): Promise<any | nu
   }
 
   // 2. Normalizar teclado español y prefijos (incluye prefijos de profesor DF-TEACHER-, DF-PROFESOR- y Pole Dance POLE-, DF-POLE-)
-  const normalized = trimmed.replace(/[/\\':_.]/g, "-").trim();
+  const normalized = trimmed
+    .replace(/[/\\':_.'’´`?¡\u2013\u2014]/g, "-")
+    .replace(/-{2,}/g, "-")
+    .trim();
   const cleanToken = normalized
     .replace(/^DF-TEACHER-/i, "")
     .replace(/^DF-PROFESOR-/i, "")
