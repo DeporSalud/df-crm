@@ -22,6 +22,7 @@ import {
   ArrowLeft,
 } from "lucide-react";
 import { isPilatesSessionUnlocked } from "@/lib/pilatesService";
+import PilatesBrandLockup from "@/components/PilatesBrandLockup";
 
 interface SidebarProps {
   onCloseMobile?: () => void;
@@ -251,45 +252,41 @@ export default function Sidebar({ onCloseMobile, onLockSession }: SidebarProps) 
       </button>
 
       {/* Brand Header */}
-      <div className={`p-5 pb-3 flex items-center ${isCollapsed ? "justify-center" : "justify-between"}`}>
-        <div className="flex items-center gap-3.5 min-w-0">
+      <div className={`p-5 pb-3 flex items-center ${isCollapsed ? "justify-center" : "justify-between gap-2"}`}>
+        {isPilatesModule ? (
           <div
             onClick={isCollapsed ? toggleCollapse : undefined}
-            className={`w-11 h-11 rounded-xl text-white flex items-center justify-center font-[family-name:var(--font-heading)] text-xl shadow-lg shrink-0 ${
-              isPilatesModule
-                ? "bg-gradient-to-br from-teal-500 to-emerald-600"
-                : "bg-gradient-to-br from-[var(--color-primary)] to-[var(--color-accent)]"
-            } ${isCollapsed ? "cursor-pointer hover:opacity-90" : ""}`}
-            title={
-              isCollapsed
-                ? isPilatesModule
-                  ? "SOLO PILATES - Clic para desplegar"
-                  : "DANCE FACTORY - Clic para desplegar"
-                : undefined
-            }
+            className={`min-w-0 flex-1 flex items-center ${isCollapsed ? "justify-center cursor-pointer hover:opacity-90" : ""}`}
+            title={isCollapsed ? "EZG Pilates · Deporsalud - Clic para desplegar" : undefined}
           >
-            {isPilatesModule ? "SP" : "DF"}
+            <PilatesBrandLockup variant={isCollapsed ? "sidebar-collapsed" : "sidebar"} />
           </div>
-          {!isCollapsed && (
-            <div className="min-w-0 animate-in fade-in duration-200">
-              {isPilatesModule ? (
-                <div className="font-[family-name:var(--font-heading)] text-xl tracking-wide text-[var(--color-text-title)] leading-none font-bold whitespace-nowrap">
-                  SOLO <span className="font-light text-teal-500">PILATES</span>
-                </div>
-              ) : (
+        ) : (
+          <div className="flex items-center gap-3.5 min-w-0">
+            <div
+              onClick={isCollapsed ? toggleCollapse : undefined}
+              className={`w-11 h-11 rounded-xl text-white flex items-center justify-center font-[family-name:var(--font-heading)] text-xl shadow-lg shrink-0 bg-gradient-to-br from-[var(--color-primary)] to-[var(--color-accent)] ${
+                isCollapsed ? "cursor-pointer hover:opacity-90" : ""
+              }`}
+              title={isCollapsed ? "DANCE FACTORY - Clic para desplegar" : undefined}
+            >
+              DF
+            </div>
+            {!isCollapsed && (
+              <div className="min-w-0 animate-in fade-in duration-200">
                 <div className="font-[family-name:var(--font-heading)] text-2xl tracking-wide text-[var(--color-text-title)] leading-none font-bold whitespace-nowrap">
                   DANCE <span className="font-light">FACTORY</span>
                 </div>
-              )}
-            </div>
-          )}
-        </div>
+              </div>
+            )}
+          </div>
+        )}
 
         {/* Mobile Close Button */}
         {onCloseMobile && (
           <button
             onClick={onCloseMobile}
-            className="md:hidden p-2 rounded-xl text-[var(--color-text-secondary)] hover:text-[var(--color-text-title)] hover:bg-[var(--color-bg-hover)] border border-[var(--color-border)] transition-colors"
+            className="md:hidden p-2 rounded-xl text-[var(--color-text-secondary)] hover:text-[var(--color-text-title)] hover:bg-[var(--color-bg-hover)] border border-[var(--color-border)] transition-colors shrink-0"
             title="Cerrar Menú"
           >
             <X size={18} />
@@ -485,27 +482,31 @@ export default function Sidebar({ onCloseMobile, onLockSession }: SidebarProps) 
               <Link
                 href="/admin/pilates"
                 onClick={handleLinkClick}
-                title={isCollapsed ? "Solo Pilates (Acceso Privado con PIN)" : undefined}
+                title={isCollapsed ? "EZG Pilates · Solo Pilates (Acceso Privado con PIN)" : undefined}
                 className={`flex items-center rounded-xl font-bold transition-all relative group border border-teal-500/30 bg-teal-500/10 hover:bg-teal-500/20 text-teal-700 dark:text-teal-300 ${
-                  isCollapsed ? "justify-center p-3 text-sm" : "gap-3 px-4 py-3 text-sm"
+                  isCollapsed ? "justify-center p-2 text-sm" : "gap-3 px-3 py-2.5 text-sm"
                 }`}
               >
-                {pilatesUnlocked ? (
-                  <Unlock size={17} className="text-teal-500 shrink-0" />
-                ) : (
-                  <Lock size={17} className="text-teal-500 shrink-0" />
+                <span className="w-7 h-7 rounded-lg bg-white border border-slate-200/90 flex items-center justify-center p-0.5 shrink-0 shadow-xs">
+                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                  <img
+                    src="/logos/ezg-pilates-icon-192.png"
+                    alt="EZG Pilates"
+                    className="w-full h-full object-contain"
+                  />
+                </span>
+                {!isCollapsed && (
+                  <span className="flex-1 leading-snug break-words">EZG Pilates</span>
                 )}
                 {!isCollapsed && (
-                  <span className="flex-1 leading-snug break-words">Solo Pilates</span>
-                )}
-                {!isCollapsed && (
-                  <span className="rounded-md bg-teal-500/20 px-1.5 py-0.5 text-[10px] font-mono font-extrabold text-teal-700 dark:text-teal-300">
-                    PIN
+                  <span className="inline-flex items-center gap-1 rounded-md bg-teal-500/20 px-1.5 py-0.5 text-[10px] font-mono font-extrabold text-teal-700 dark:text-teal-300">
+                    {pilatesUnlocked ? <Unlock size={10} /> : <Lock size={10} />}
+                    <span>PIN</span>
                   </span>
                 )}
                 {isCollapsed && (
                   <div className="absolute left-full ml-3 px-2.5 py-1.5 rounded-lg bg-[var(--color-bg-card)] border border-[var(--color-border)] text-[var(--color-text-title)] text-xs font-bold whitespace-nowrap shadow-xl opacity-0 pointer-events-none group-hover:opacity-100 transition-opacity z-50">
-                    Solo Pilates (PIN)
+                    EZG Pilates (PIN)
                   </div>
                 )}
               </Link>

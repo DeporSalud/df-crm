@@ -8,13 +8,13 @@ import {
   X,
   MapPin,
   QrCode,
-  Sparkles,
 } from "lucide-react";
 import {
   PilatesCheckInEvent,
   formatPilatesMonthShort,
   getPilatesInitials,
 } from "@/lib/pilatesService";
+import PilatesBrandLockup from "@/components/PilatesBrandLockup";
 
 interface PilatesToastCardProps {
   event: PilatesCheckInEvent;
@@ -133,10 +133,7 @@ function PilatesToastCard({ event, onDismiss, autoCloseMs }: PilatesToastCardPro
                         : "Entrada registrada"}
                     </span>
                   </span>
-                  <span className="inline-flex items-center gap-1 text-[10px] font-bold text-teal-400">
-                    <Sparkles size={10} />
-                    <span>Pilates</span>
-                  </span>
+                  <PilatesBrandLockup variant="toast" />
                 </div>
                 <h3 className="mt-1 text-sm font-extrabold text-[var(--color-text-title)] leading-snug break-words">
                   {event.nombreCompleto}

@@ -39,6 +39,7 @@ import {
   Landmark,
 } from "lucide-react";
 import { isRealtimeSyncConnected, subscribeSyncEvent } from "@/lib/syncEventBus";
+import PilatesBrandLockup from "@/components/PilatesBrandLockup";
 import {
   PILATES_CENTROS,
   PILATES_PLAN_PRESETS,
@@ -620,49 +621,114 @@ export default function SoloPilatesPage() {
     }, 0);
   };
 
-  const handleDownloadQrPng = () => {
+  const loadBrandImage = (src: string): Promise<HTMLImageElement | null> =>
+    new Promise((resolve) => {
+      const img = new window.Image();
+      img.crossOrigin = "anonymous";
+      img.onload = () => resolve(img);
+      img.onerror = () => resolve(null);
+      img.src = src;
+    });
+
+  const handleDownloadQrPng = async () => {
     if (!qrStudent || !qrCanvasWrapperRef.current) return;
     const qrCanvas = qrCanvasWrapperRef.current.querySelector("canvas");
     if (!qrCanvas) return;
 
-    // Componer tarjeta limpia lista para enviar por WhatsApp o imprimir
+    // Componer tarjeta blanca limpia (estilo cartel Enrique: ezg pilates GRANDE arriba + Deporsalud PEQUEÑITO abajo)
+    const [ezgImg, deporImg] = await Promise.all([
+      loadBrandImage("/logos/ezg-pilates.png"),
+      loadBrandImage("/logos/deporsalud.png"),
+    ]);
+
     const cardCanvas = document.createElement("canvas");
-    cardCanvas.width = 600;
-    cardCanvas.height = 760;
+    cardCanvas.width = 640;
+    cardCanvas.height = 880;
     const ctx = cardCanvas.getContext("2d");
     if (!ctx) return;
 
+    // Fondo blanco puro (ahorra tinta al imprimir y ultra nítido en WhatsApp)
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, 640, 880);
+
+    // Banda superior sutil verde/teal corporativa
+    ctx.fillStyle = "#0d9488";
+    ctx.fillRect(0, 0, 640, 12);
+
+    // Logotipo EZG PILATES en GRANDE arriba
+    if (ezgImg && ezgImg.naturalWidth > 0) {
+      const maxW = 320;
+      const maxH = 148;
+      const ratio = Math.min(maxW / ezgImg.naturalWidth, maxH / ezgImg.naturalHeight);
+      const drawW = ezgImg.naturalWidth * ratio;
+      const drawH = ezgImg.naturalHeight * ratio;
+      ctx.drawImage(ezgImg, (640 - drawW) / 2, 34 + (maxH - drawH) / 2, drawW, drawH);
+    } else {
+      ctx.fillStyle = "#0f172a";
+      ctx.font = "bold 34px sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText("EZG PILATES · ACCESO 24H", 320, 115);
+    }
+
+    // Subtítulo discreto de pase
+    ctx.fillStyle = "#0f766e";
+    ctx.font = "bold 16px sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText("PASE PERSONAL QR · ACCESO 24H", 320, 206);
+
+    // Marco elegante para el código QR
+    ctx.fillStyle = "#f8fafc";
+    ctx.strokeStyle = "#cbd5e1";
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.roundRect(145, 228, 350, 350, 24);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.drawImage(qrCanvas, 175, 258, 290, 290);
+
+    // Datos del alumno
     ctx.fillStyle = "#0f172a";
-    ctx.fillRect(0, 0, 600, 760);
+    ctx.font = "bold 28px sans-serif";
+    ctx.fillText(qrStudent.nombre_completo.slice(0, 34), 320, 632);
 
     ctx.fillStyle = "#0d9488";
-    ctx.fillRect(0, 0, 600, 110);
+    ctx.font = "bold 26px monospace";
+    ctx.fillText(qrStudent.codigo_qr, 320, 676);
 
-    ctx.fillStyle = "#ffffff";
-    ctx.font = "bold 28px sans-serif";
-    ctx.textAlign = "center";
-    ctx.fillText("SOLO PILATES · ACCESO 24H", 300, 66);
+    ctx.fillStyle = "#475569";
+    ctx.font = "18px sans-serif";
+    ctx.fillText(`${qrStudent.tipo_plan}`, 320, 718);
 
-    ctx.fillStyle = "#ffffff";
-    ctx.fillRect(140, 155, 320, 320);
-    ctx.drawImage(qrCanvas, 165, 180, 270, 270);
+    // Separador fino + Logotipo DEPORSALUD en PEQUEÑITO abajo
+    ctx.strokeStyle = "#e2e8f0";
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(160, 756);
+    ctx.lineTo(480, 756);
+    ctx.stroke();
 
-    ctx.fillStyle = "#f8fafc";
-    ctx.font = "bold 26px sans-serif";
-    ctx.fillText(qrStudent.nombre_completo.slice(0, 34), 300, 540);
-
-    ctx.fillStyle = "#5eead4";
-    ctx.font = "bold 24px monospace";
-    ctx.fillText(qrStudent.codigo_qr, 300, 588);
+    if (deporImg && deporImg.naturalWidth > 0) {
+      const maxW = 190;
+      const maxH = 34;
+      const ratio = Math.min(maxW / deporImg.naturalWidth, maxH / deporImg.naturalHeight);
+      const drawW = deporImg.naturalWidth * ratio;
+      const drawH = deporImg.naturalHeight * ratio;
+      ctx.drawImage(deporImg, (640 - drawW) / 2, 782 + (maxH - drawH) / 2, drawW, drawH);
+    } else {
+      ctx.fillStyle = "#64748b";
+      ctx.font = "bold 16px sans-serif";
+      ctx.fillText("DEPORSALUD", 320, 804);
+    }
 
     ctx.fillStyle = "#94a3b8";
-    ctx.font = "18px sans-serif";
-    ctx.fillText(`${qrStudent.tipo_plan} · Horario Flexible 24h`, 300, 645);
+    ctx.font = "13px sans-serif";
+    ctx.fillText("Paseo Castilla, 26 · Plaza El Tejar, 13 · Alcorcón", 320, 846);
 
     const url = cardCanvas.toDataURL("image/png");
     const a = document.createElement("a");
     a.href = url;
-    a.download = `QR_${qrStudent.codigo_qr}_${qrStudent.nombre_completo.replace(/\s+/g, "_")}.png`;
+    a.download = `QR_EZG_Pilates_${qrStudent.codigo_qr}_${qrStudent.nombre_completo.replace(/\s+/g, "_")}.png`;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
@@ -915,14 +981,19 @@ export default function SoloPilatesPage() {
     return (
       <div className="min-h-[75vh] flex items-center justify-center py-6 px-2 animate-in fade-in duration-200">
         <div className="w-full max-w-md rounded-3xl border border-[var(--color-border)] bg-[var(--color-bg-card)] p-6 sm:p-8 shadow-2xl space-y-6">
-          <div className="text-center space-y-2.5">
-            <div className="w-16 h-16 rounded-2xl bg-gradient-to-br from-teal-500 to-emerald-600 text-white flex items-center justify-center mx-auto shadow-lg shadow-teal-500/25">
-              <Lock size={28} />
+          <div className="text-center space-y-3">
+            <div className="relative inline-block">
+              <PilatesBrandLockup variant="lock" />
+              <span className="absolute -bottom-2 -right-2 w-8 h-8 rounded-xl bg-teal-600 text-white flex items-center justify-center shadow-md border-2 border-[var(--color-bg-card)]">
+                <Lock size={15} />
+              </span>
             </div>
-            <span className="inline-flex items-center gap-1.5 rounded-full bg-teal-500/12 border border-teal-500/30 px-3 py-1 text-xs font-bold uppercase tracking-wider text-teal-600 dark:text-teal-400">
-              <ShieldCheck size={14} />
-              <span>Unidad Independiente · Deporsalud S.L.</span>
-            </span>
+            <div>
+              <span className="inline-flex items-center gap-1.5 rounded-full bg-teal-500/12 border border-teal-500/30 px-3 py-1 text-xs font-bold uppercase tracking-wider text-teal-600 dark:text-teal-400">
+                <ShieldCheck size={14} />
+                <span>Unidad Independiente · Deporsalud S.L.</span>
+              </span>
+            </div>
             <h1 className="text-2xl sm:text-3xl font-extrabold font-[family-name:var(--font-heading)] text-[var(--color-text-title)] leading-snug break-words">
               Acceso Privado Solo Pilates
             </h1>
@@ -1004,44 +1075,47 @@ export default function SoloPilatesPage() {
     <div className="space-y-6 pb-28 animate-in fade-in duration-200">
       {/* Cabecera Ejecutiva */}
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 rounded-3xl border border-[var(--color-border)] bg-[var(--color-bg-card)] p-5 sm:p-6 shadow-lg">
-        <div className="space-y-1.5 min-w-0">
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="inline-flex items-center gap-1.5 rounded-full bg-teal-500/15 border border-teal-500/35 px-3 py-1 text-[11px] font-extrabold uppercase tracking-wider text-teal-600 dark:text-teal-400">
-              <Sparkles size={13} className="shrink-0" />
-              <span>Unidad Privada · Deporsalud S.L.</span>
-            </span>
-            <span
-              className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-[11px] font-bold border ${
-                realtimeOnline
-                  ? "bg-emerald-500/12 border-emerald-500/30 text-emerald-600 dark:text-emerald-400"
-                  : "bg-amber-500/12 border-amber-500/30 text-amber-600 dark:text-amber-400"
-              }`}
-            >
+        <div className="flex flex-col sm:flex-row sm:items-center gap-4 min-w-0">
+          <PilatesBrandLockup variant="header" />
+          <div className="space-y-1.5 min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="inline-flex items-center gap-1.5 rounded-full bg-teal-500/15 border border-teal-500/35 px-3 py-1 text-[11px] font-extrabold uppercase tracking-wider text-teal-600 dark:text-teal-400">
+                <Sparkles size={13} className="shrink-0" />
+                <span>Unidad Privada · Deporsalud S.L.</span>
+              </span>
               <span
-                className={`h-2 w-2 rounded-full ${
-                  realtimeOnline ? "bg-emerald-500 animate-pulse" : "bg-amber-500"
+                className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-[11px] font-bold border ${
+                  realtimeOnline
+                    ? "bg-emerald-500/12 border-emerald-500/30 text-emerald-600 dark:text-emerald-400"
+                    : "bg-amber-500/12 border-amber-500/30 text-amber-600 dark:text-amber-400"
                 }`}
-              />
-              <span>
-                {realtimeOnline
-                  ? "Centros Sincronizados en Vivo (<150ms)"
-                  : "Sincronización Local Activa"}
+              >
+                <span
+                  className={`h-2 w-2 rounded-full ${
+                    realtimeOnline ? "bg-emerald-500 animate-pulse" : "bg-amber-500"
+                  }`}
+                />
+                <span>
+                  {realtimeOnline
+                    ? "Centros Sincronizados en Vivo (<150ms)"
+                    : "Sincronización Local Activa"}
+                </span>
               </span>
-            </span>
-            <span className="inline-flex items-center gap-1.5 rounded-full bg-[var(--color-bg)] border border-[var(--color-border)] px-3 py-1 text-[11px] font-bold text-[var(--color-text-title)]">
-              <MapPin size={12} className="text-teal-500 shrink-0" />
-              <span>
-                {securityCfg.centro} · {securityCfg.pcAlias}
+              <span className="inline-flex items-center gap-1.5 rounded-full bg-[var(--color-bg)] border border-[var(--color-border)] px-3 py-1 text-[11px] font-bold text-[var(--color-text-title)]">
+                <MapPin size={12} className="text-teal-500 shrink-0" />
+                <span>
+                  {securityCfg.centro} · {securityCfg.pcAlias}
+                </span>
               </span>
-            </span>
+            </div>
+            <h1 className="text-2xl sm:text-3xl font-extrabold font-[family-name:var(--font-heading)] text-[var(--color-text-title)] leading-snug break-words">
+              EZG Pilates · Control y Facturación 24h
+            </h1>
+            <p className="text-xs text-[var(--color-text-secondary)] leading-relaxed">
+              Censo, códigos QR de acceso libre 24h, cuotas SEPA/mostrador y contabilidad 100%
+              separados de la Escuela de Baile.
+            </p>
           </div>
-          <h1 className="text-2xl sm:text-3xl font-extrabold font-[family-name:var(--font-heading)] text-[var(--color-text-title)] leading-snug break-words">
-            Solo Pilates · Control y Facturación 24h
-          </h1>
-          <p className="text-xs text-[var(--color-text-secondary)] leading-relaxed">
-            Censo, códigos QR de acceso libre 24h, bonos y contabilidad 100% separados de la
-            Escuela de Baile.
-          </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5 shrink-0">
@@ -3583,35 +3657,54 @@ export default function SoloPilatesPage() {
               </button>
             </div>
 
-            <h2
-              id={qrDialogTitleId}
-              className="text-xl font-extrabold text-[var(--color-text-title)] leading-snug break-words"
-            >
-              {qrStudent.nombre_completo}
-            </h2>
-
-            <div
-              ref={qrCanvasWrapperRef}
-              className="mx-auto inline-flex items-center justify-center rounded-3xl bg-white p-5 shadow-inner border border-slate-200"
-            >
-              <QRCodeCanvas
-                value={qrStudent.codigo_qr}
-                size={210}
-                level="H"
-                marginSize={2}
+            {/* Tarjeta visual de Pase QR con branding oficial (ezg pilates GRANDE arriba + Deporsalud PEQUEÑITO abajo) */}
+            <div className="rounded-3xl bg-white border border-slate-200 px-5 py-5 shadow-md space-y-3.5 text-slate-900">
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img
+                src="/logos/ezg-pilates.png"
+                alt="EZG Pilates"
+                className="h-14 w-auto max-w-[200px] mx-auto object-contain"
               />
+
+              <h2
+                id={qrDialogTitleId}
+                className="text-lg font-extrabold text-slate-900 leading-snug break-words"
+              >
+                {qrStudent.nombre_completo}
+              </h2>
+
+              <div
+                ref={qrCanvasWrapperRef}
+                className="mx-auto inline-flex items-center justify-center rounded-2xl bg-white p-3.5 shadow-inner border border-slate-200"
+              >
+                <QRCodeCanvas
+                  value={qrStudent.codigo_qr}
+                  size={200}
+                  level="H"
+                  marginSize={2}
+                />
+              </div>
+
+              <div>
+                <p className="font-mono text-lg font-extrabold text-teal-700">
+                  {qrStudent.codigo_qr}
+                </p>
+                <p className="text-xs text-slate-600 mt-0.5">
+                  {qrStudent.tipo_plan} · Lectura instantánea en los 2 centros
+                </p>
+              </div>
+
+              <div className="pt-2.5 border-t border-slate-200 flex flex-col items-center gap-1">
+                {/* eslint-disable-next-line @next/next/no-img-element */}
+                <img
+                  src="/logos/deporsalud.png"
+                  alt="Deporsalud"
+                  className="h-3.5 w-auto max-w-[115px] object-contain opacity-95"
+                />
+              </div>
             </div>
 
-            <div>
-              <p className="font-mono text-lg font-extrabold text-teal-600 dark:text-teal-400">
-                {qrStudent.codigo_qr}
-              </p>
-              <p className="text-xs text-[var(--color-text-secondary)] mt-0.5">
-                {qrStudent.tipo_plan} · Lectura instantánea en los 2 PCs
-              </p>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-2">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
               <button
                 type="button"
                 onClick={handleDownloadQrPng}

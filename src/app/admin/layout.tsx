@@ -6,6 +6,7 @@ import Sidebar from "@/components/layout/Sidebar";
 import { SedeProvider, useSede } from "@/context/SedeContext";
 import GlobalCobroModal from "@/components/GlobalCobroModal";
 import GlobalScannerWidget from "@/components/GlobalScannerWidget";
+import PilatesBrandLockup from "@/components/PilatesBrandLockup";
 import { 
   Menu, 
   Lock, 
@@ -461,32 +462,30 @@ function AdminLayoutInner({ children }: { children: React.ReactNode }) {
               <Menu size={20} />
             </button>
             
-            <div className="flex items-center gap-2">
-              <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-[var(--color-primary)] to-[var(--color-accent)] text-white flex items-center justify-center font-[family-name:var(--font-heading)] text-sm shadow-md font-bold">
-                DF
+            {isPilatesRoute ? (
+              <PilatesBrandLockup variant="mobile-bar" />
+            ) : (
+              <div className="flex items-center gap-2">
+                <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-[var(--color-primary)] to-[var(--color-accent)] text-white flex items-center justify-center font-[family-name:var(--font-heading)] text-sm shadow-md font-bold">
+                  DF
+                </div>
+                <span className="font-bold text-[var(--color-text-title)] font-[family-name:var(--font-heading)] text-base tracking-wide">
+                  DANCE FACTORY
+                </span>
               </div>
-              <span className="font-bold text-[var(--color-text-title)] font-[family-name:var(--font-heading)] text-base tracking-wide">
-                DANCE FACTORY
-              </span>
-            </div>
+            )}
           </div>
 
           <div className="flex items-center gap-2">
-            <span
-              className={`text-[10px] font-bold px-2 py-1 rounded-md bg-[var(--color-bg)] border uppercase ${
-                isPilatesRoute
-                  ? "text-teal-500 border-teal-500/35"
-                  : "text-[var(--color-primary)] border-[var(--color-border)]"
-              }`}
-            >
-              {isPilatesRoute
-                ? "Solo Pilates"
-                : activeSede === "tejar"
-                ? "S1 Tejar"
-                : activeSede === "castilla"
-                ? "S2 Castilla"
-                : "Consolidado"}
-            </span>
+            {!isPilatesRoute && (
+              <span className="text-[10px] font-bold px-2 py-1 rounded-md bg-[var(--color-bg)] border text-[var(--color-primary)] border-[var(--color-border)] uppercase">
+                {activeSede === "tejar"
+                  ? "S1 Tejar"
+                  : activeSede === "castilla"
+                  ? "S2 Castilla"
+                  : "Consolidado"}
+              </span>
+            )}
 
             <button
               onClick={toggleTheme}
